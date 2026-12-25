@@ -73,6 +73,7 @@ class Config:
     confidence_threshold: float
     default_driver_name: str
     workers: int
+    auto_open_excel: bool = True
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
@@ -106,7 +107,8 @@ class Config:
                                           else base / part.strip()]],
             confidence_threshold=float(cp["ocr"]["confidence_threshold"]),
             default_driver_name=cp["driver"].get("default_driver_name", "").strip(),
-            workers=int(cp["ocr"].get("workers", "4")),
+            workers=int(cp["ocr"].get("workers", "8")),
+            auto_open_excel=cp.getboolean("gui", "auto_open_excel", fallback=True),
         )
         if not cfg.reference_xlsx.exists():
             raise FileNotFoundError(f"参考模板不存在: {cfg.reference_xlsx}")

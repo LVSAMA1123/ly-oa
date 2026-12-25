@@ -51,7 +51,7 @@ def extract_fields(img: np.ndarray,
 
     若传入 workshop profile,则按该车间的标签别名与边界提取；否则回退默认标签。
     """
-    engine = get_engine()
+    engine = get_engine(getattr(profile, "ocr_box_thresh", 0.5))
     result, _ = engine(img)
     if not result:
         return {}

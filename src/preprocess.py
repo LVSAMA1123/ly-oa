@@ -92,14 +92,34 @@ def rotate_image(img: np.ndarray, angle: int) -> np.ndarray:
     raise ValueError(f"不支持的角度: {angle}(只支持 0/90/180/270)")
 
 
-def preprocess_image(img: np.ndarray) -> np.ndarray:
-    """OCR 前预处理:旋转校正 + 对比度增强 + 适当放大."""
-    img = _auto_rotate(img)
-    img = _enhance_contrast(img)
+def normalize_size(img: np.ndarray, short_side: int = 1200) -> np.ndarray:
+    """把图像短边归一到 short_side,大幅降低 OCR 检测耗时.
+
+    RapidOCR 检测模型默认把短边缩到 736;手机原图常为 3000~4000px,
+    先在这里用 INTER_AREA 缩小,可以避免把数千万像素送进检测预处理(提速 2 倍以上)。
+    小图则适度放大,保证字高足够识别。
+    """
     H, W = img.shape[:2]
-    if H < 1200:
-        scale = 1200 / H
-        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_LANCZOS4)
+    side = min(H, W)
+    if side <= 0:
+        return img
+    scale = short_side / side
+    if abs(scale - 1.0) < 0.02:
+        return img
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4
+    return cv2.resize(img, None, fx=scale, fy=scale, interpolation=interp)
+
+
+def preprocess_image(img: np.ndarray, auto_rotate: bool = True) -> np.ndarray:
+    """OCR 前预处理:尺寸归一 + 旋转校正 + 对比度增强.
+
+    去倾斜只对基准图做一次;90/180/270 方向基于已校正的基准图旋转,
+    不再重复 Hough 检测,也避免把竖线误判为水平线。
+    """
+    img = normalize_size(img)
+    if auto_rotate:
+        img = _auto_rotate(img)
+    img = _enhance_contrast(img)
     return img
 
 

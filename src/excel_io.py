@@ -144,6 +144,8 @@ def create_daily_xlsx(
             cell = ws.cell(row=r, column=3)
             if not isinstance(cell, MergedCell):
                 cell.value = _dt_to_excel_time(rec.装车日期)
+                # 固定为时间显示格式,避免示例模板(General)把时间显示成 0.411678 小数
+                cell.number_format = "h:mm:ss;@"
         cell = ws.cell(row=r, column=4)
         if not isinstance(cell, MergedCell):
             cell.value = rec.货品名称

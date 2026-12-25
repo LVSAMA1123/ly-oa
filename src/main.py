@@ -32,6 +32,11 @@ from .validate import (
     COL_装车时间,
     ParseResult,
     Record,
+    _norm_num,
+    _parse_dt,
+    _parse_no,
+    _parse_plate,
+    _parse_time_only,
     make_failed_record,
     parse_and_check,
 )
@@ -102,19 +107,24 @@ def _good_enough(pr: ParseResult) -> bool:
     )
 
 
-def _try_orientation(img: np.ndarray, angle: int, cfg: Config,
+def _try_orientation(base: np.ndarray, angle: int, cfg: Config,
                      template: dict, profile: WorkshopProfile,
                      target_date: date | None = None) -> ParseResult:
-    """对指定旋转角度做一次完整识别;OCR 崩溃时返回空结果,不影响其它方向."""
+    """对已预处理(归一/去倾斜/增强)的基准图做指定角度识别。
+
+    OCR 崩溃时返回空结果,不影响其它方向。
+    """
     try:
-        rot = rotate_image(img, angle)
-        rot = preprocess_image(rot)
+        rot = rotate_image(base, angle)
         raw = extract_fields(rot, profile)
         labels = profile.labels()
         missing = [k for k in labels if not raw.get(k, ("", 0.0))[0]]
-        if missing:
+        # 六车间新版过磅单的 ROI 与全局 template.json 不符,禁用兜底裁剪以免污染结果
+        if missing and getattr(profile, "use_template_fallback", True):
             cells = crop_cells(rot, template)
-            for k, v in recognize_cells({k: cells[k] for k in missing if k in cells}).items():
+            for k, v in recognize_cells(
+                    {k: cells[k] for k in missing if k in cells},
+                    box_thresh=getattr(profile, "ocr_box_thresh", 0.5)).items():
                 if v[0]:
                     raw.setdefault(k, v)
         return parse_and_check(raw, cfg.confidence_threshold,
@@ -141,6 +151,59 @@ def _finalize(image_path: Path, best_pr: ParseResult, best_angle: int,
     return best_pr
 
 
+def _field_trustworthy(field: str, text: str, conf: float) -> bool:
+    """判断某字段的 OCR 候选是否可信(能解析 + 数值/格式在合理范围).
+
+    用于跨角度择优:只有可信候选才允许补进最优角度的结果,避免把别的
+    方向读到的印章碎片、隔壁单元格文字当成有效值。
+    """
+    if not text or conf < 0.45:
+        return False
+    if field in ("毛重", "皮重", "净重"):
+        n = _norm_num(text)
+        return n is not None and 15000 <= n <= 55000
+    if field in ("检毛", "检皮"):
+        return bool(_parse_dt(text) or _parse_time_only(text))
+    if field == "车号":
+        return bool(_parse_plate(text))
+    if field == "编号":
+        return bool(_parse_no(text))
+    return True
+
+
+def _merge_orientation_fields(best_pr: ParseResult,
+                              angle_results: list[ParseResult],
+                              cfg: Config, profile: WorkshopProfile,
+                              target_date: date | None) -> ParseResult:
+    """以最优角度为底,用其它角度的可信候选补齐缺失/不合理字段,再重新校验.
+
+    只补「当前角度没有或不合理」的字段,且仅当合并后评分不下降才采用,
+    保证不会把已正确的结果改坏。
+    """
+    raw = dict(best_pr.raw_fields or {})
+    if not raw:
+        return best_pr
+    cands: dict[str, list[tuple[str, float]]] = {}
+    for pr in angle_results:
+        for k, v in (pr.raw_fields or {}).items():
+            if _field_trustworthy(k, v[0], v[1]):
+                cands.setdefault(k, []).append(v)
+    changed = False
+    for k, vs in cands.items():
+        cur = raw.get(k, ("", 0.0))
+        if not _field_trustworthy(k, cur[0], cur[1]):
+            raw[k] = max(vs, key=lambda x: x[1])
+            changed = True
+    if not changed:
+        return best_pr
+    merged = parse_and_check(raw, cfg.confidence_threshold,
+                             cfg.default_driver_name, profile=profile,
+                             target_date=target_date)
+    if _score_result(merged) >= _score_result(best_pr):
+        return merged
+    return best_pr
+
+
 def process_one(image_path: Path, cfg: Config, template: dict,
                 profile: WorkshopProfile, target_date: date | None = None) -> ParseResult | None:
     """单张串行识别(调试/单图调用用);批量入口走 _run_batch 的并行两波."""
@@ -149,11 +212,12 @@ def process_one(image_path: Path, cfg: Config, template: dict,
         log_image(cfg.log_file, image_path.name, "FAIL", "读图失败")
         return None
 
+    base = preprocess_image(img)
     best_pr: ParseResult | None = None
     best_score = -1.0
     best_angle = 0
     for angle in (0, 90, 180, 270):
-        pr = _try_orientation(img, angle, cfg, template, profile, target_date)
+        pr = _try_orientation(base, angle, cfg, template, profile, target_date)
         score = _score_result(pr)
         if score > best_score:
             best_score = score
@@ -180,7 +244,7 @@ def _find_date_dirs(cfg: Config, target: date) -> list[Path]:
 
 def _n_workers(cfg: Config) -> int:
     """并行 OCR 线程数:取 config 值,并限制到 [1, CPU 核数] 区间."""
-    want = int(getattr(cfg, "workers", 4) or 4)
+    want = int(getattr(cfg, "workers", 6) or 6)
     cpu = os.cpu_count() or 1
     return max(1, min(want, cpu))
 
@@ -197,13 +261,26 @@ def _run_batch(images: list[Path], target_date: date, cfg: Config,
     """
     nw = _n_workers(cfg)
 
-    # 读图(串行,快),读失败单独记日志
-    loaded: dict[Path, np.ndarray | None] = {}
-    for p in images:
+    # 读图 + 一次性预处理(尺寸归一/去倾斜/增强);并行摊薄大图解码与 Hough 耗时,
+    # 并让内存里只保留归一化后的小图。读失败单独记日志。
+    def _load_one(p: Path) -> np.ndarray | None:
         img = imread(p)
-        loaded[p] = img
-        if img is None:
-            log_image(cfg.log_file, p.name, "FAIL", "读图失败")
+        return None if img is None else preprocess_image(img)
+
+    loaded: dict[Path, np.ndarray | None] = {}
+    if nw > 1 and len(images) > 1:
+        with ThreadPoolExecutor(max_workers=nw) as ex:
+            pairs = zip(images, ex.map(_load_one, images))
+            for p, img in pairs:
+                loaded[p] = img
+                if img is None:
+                    log_image(cfg.log_file, p.name, "FAIL", "读图失败")
+    else:
+        for p in images:
+            img = _load_one(p)
+            loaded[p] = img
+            if img is None:
+                log_image(cfg.log_file, p.name, "FAIL", "读图失败")
 
     ok_imgs = [p for p in images if loaded[p] is not None]
 
@@ -220,23 +297,30 @@ def _run_batch(images: list[Path], target_date: date, cfg: Config,
         for p in ok_imgs:
             first[p] = _orient0(p)[1]
 
-    # 第二波:0° 不够好的图片,90/180/270 并行
-    todo = [p for p in ok_imgs if not _good_enough(first[p])]
-    second: dict[Path, dict[int, ParseResult]] = {p: {} for p in todo}
+    # 第二波:逐角度 90 → 180 → 270 并行,每张图一旦结果已完整无误就停止后续角度,
+    # 相比"一律跑满 3 个方向"通常可再省 1/3~2/3 的难图 OCR 次数。
+    pending = [p for p in ok_imgs if not _good_enough(first[p])]
+    second: dict[Path, dict[int, ParseResult]] = {p: {} for p in pending}
 
     def _orient(pa: tuple[Path, int]) -> tuple[Path, int, ParseResult]:
         p, ang = pa
         return p, ang, _try_orientation(loaded[p], ang, cfg, template, profile, target_date)
 
-    ang_tasks = [(p, a) for p in todo for a in (90, 180, 270)]
-    if nw > 1 and ang_tasks:
-        with ThreadPoolExecutor(max_workers=nw) as ex:
-            for p, ang, pr in ex.map(_orient, ang_tasks):
-                second[p][ang] = pr
-    else:
-        for pa in ang_tasks:
-            p, ang, pr = _orient(pa)
-            second[p][ang] = pr
+    for ang in (90, 180, 270):
+        if not pending:
+            break
+        ang_tasks = [(p, ang) for p in pending]
+        if nw > 1 and len(ang_tasks) > 1:
+            with ThreadPoolExecutor(max_workers=nw) as ex:
+                got = list(ex.map(_orient, ang_tasks))
+        else:
+            got = [_orient(t) for t in ang_tasks]
+        still_bad = []
+        for p, a, pr in got:
+            second[p][a] = pr
+            if not _good_enough(pr):
+                still_bad.append(p)
+        pending = still_bad
 
     # 汇总:每张选最优方向 + 收尾(日期兜底/打印)
     results: list[tuple[Path, ParseResult | None]] = []
@@ -251,6 +335,10 @@ def _run_batch(images: list[Path], target_date: date, cfg: Config,
             sc = _score_result(pr)
             if sc > best_score:
                 best_score, best_pr, best_angle = sc, pr, ang
+        # 跨角度字段择优:补齐最优角度漏检的车牌/时间/重量(带合理性校验)
+        best_pr = _merge_orientation_fields(
+            best_pr, [first[p]] + list(second.get(p, {}).values()),
+            cfg, profile, target_date)
         results.append((p, _finalize(p, best_pr, best_angle, target_date, cfg)))
 
     rows: list[tuple[Record, dict[str, str], Path]] = []

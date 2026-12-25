@@ -27,3 +27,6 @@ Thumbs.db
 # IDE
 .idea/
 .vscode/
+
+# 本地诊断/实验记录（含生产识别数据，仅本地保留）
+diagnose/

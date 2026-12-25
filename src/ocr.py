@@ -18,17 +18,22 @@ import cv2
 cv2.setNumThreads(2)
 
 
-_engine: RapidOCR | None = None
+_engines: dict[float, RapidOCR] = {}
 
 
-def get_engine() -> RapidOCR:
-    global _engine
-    if _engine is None:
-        _engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
-    return _engine
+def get_engine(box_thresh: float = 0.5) -> RapidOCR:
+    """按检测阈值缓存 OCR 引擎(六车间 ocr_box_thresh=0.3 用于识别小字时间行)."""
+    key = round(float(box_thresh), 3)
+    eng = _engines.get(key)
+    if eng is None:
+        eng = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1,
+                       box_thresh=key)
+        _engines[key] = eng
+    return eng
 
 
-def recognize_cells(cells: dict[str, np.ndarray]) -> dict[str, tuple[str, float]]:
+def recognize_cells(cells: dict[str, np.ndarray],
+                    box_thresh: float = 0.5) -> dict[str, tuple[str, float]]:
     """对每个字段子图跑 OCR,返回 {字段名: (识别文本, 置信度)}.
 
     若字段无识别结果,返回 ("", 0.0).同格子内多段文字合并(从左到右拼接),

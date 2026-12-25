@@ -32,6 +32,8 @@ class ParseResult:
     low_conf_fields: list[str] = field(default_factory=list)
     # 黄色填充标记:{列字母: 原因},例如 {"A": "编号格式不对"}
     yellow_marks: dict[str, str] = field(default_factory=dict)
+    # 本次识别的原始字段文本(供跨角度择优合并用),不影响校验结果
+    raw_fields: dict[str, tuple[str, float]] | None = None
 
 
 # Excel 列字母
@@ -167,8 +169,12 @@ def _parse_no(s: str) -> str | None:
     if not s:
         return None
     s = s.strip().upper().replace(" ", "")
-    # 正常: XMG + 12-14 位数字
+    # 正常: XMG + 12-14 位数字(环保车间旧版过磅单)
     m = re.search(r"(XMG\d{12,14})", s)
+    if m:
+        return m.group(1)
+    # 六车间新版「北方稀土冶炼过磅单」检斤号: SW + 8位日期 + 4位流水号
+    m = re.search(r"(SW\d{12})", s)
     if m:
         return m.group(1)
     # 兜底:前缀被污渍/印章破坏,但后面跟着完整日期时间,如 "MG20260812155600" 或 "G20260812155600"
@@ -219,28 +225,29 @@ def parse_and_check(
     w: list[str] = []
     yellow: dict[str, str] = {}
     pr_low_conf_fields: list[str] = []
+    no_timestamp: datetime | None = None  # 编号 XMG+年月日时分秒 中的时间戳,用于时间兜底
 
     # 编号 → 备注(仅在需要编号的车间处理)
     if "编号" in profile.labels():
         no_text, no_conf = raw.get("编号", ("", 0.0))
-        no = _parse_no(no_text) if profile.number_format == "xmg" else None
+        no = _parse_no(no_text) if profile.number_format != "none" else None
         if no is None:
             if no_text:
                 w.append(f"编号格式异常: {no_text!r}")
-            yellow[COL_备注] = "编号未识别"
+            # 编号只是备注/溯源字段,不影响车号/时间/重量等业务数据。
+            # 印章常盖住编号行,不再因它标黄整行(只记 warning 便于排查)。
         else:
             m = re.match(r"^XMG(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$", no)
             if m:
-                yy, mo, dd, _hh, _mi, _ss = m.groups()
+                yy, mo, dd, hh, mi, ss = m.groups()
                 try:
-                    datetime(int(yy), int(mo), int(dd))
+                    no_timestamp = datetime(int(yy), int(mo), int(dd),
+                                            int(hh), int(mi), int(ss))
                 except (ValueError, TypeError):
                     w.append(f"编号日期非法: {no}")
             r.备注 = no
         # 编号完整匹配 = 结构自证正确,低置信多为印章碎片拖低,不再标黄
-        if no is None and no_conf < conf_threshold and no_text:
-            yellow[COL_备注] = f"编号低置信({no_conf:.2f})"
-            pr_low_conf_fields.append("编号")
+        # (编号低置信同样只记 warning,不触发人工核对)
 
     # 装车时间:固定优先从 检毛 取,取不到再用 检皮 兜底,与 date_field 解耦
     time_fields = ["检毛", "检皮"]
@@ -271,6 +278,14 @@ def parse_and_check(
             time_parsed_from = txt
             break
 
+    # 兜底:检毛/检皮都没解析出时间时,用编号 XMG+年月日时分秒 中的完整时间戳
+    if time_field_used == "" and no_timestamp is not None:
+        record_time = no_timestamp.time()
+        parsed_full_dt = no_timestamp
+        time_field_used = "编号"
+        time_parsed_from = r.备注 or ""
+        time_conf = raw.get("编号", ("", 0.0))[1]
+
     # 装车日期:优先用 target_date(输入目录日期);无 target_date 时从时间字段的完整日期推导
     if target_date is not None:
         r.装车日期 = datetime.combine(target_date, record_time)
@@ -282,7 +297,8 @@ def parse_and_check(
         r.装车日期 = datetime.combine(date.today(), record_time)
         yellow[COL_装车时间] = "仅识别到时间,日期按今天"
 
-    if time_field_used and time_conf < conf_threshold:
+    # 时间能解析出合法格式即为结构自证,仅置信度极低(<0.50)才因低置信标黄
+    if time_field_used and time_conf < min(conf_threshold, 0.50):
         yellow[COL_装车时间] = f"{time_field_used}低置信({time_conf:.2f})"
         pr_low_conf_fields.append(time_field_used)
 
@@ -316,39 +332,76 @@ def parse_and_check(
         yellow[COL_车牌] = "车牌未识别"
     else:
         r.车牌号 = cp
-    if cp_conf < conf_threshold and cp_text:
+    # _parse_plate 已做格式校验(结构自证),仅置信度极低时标黄
+    if cp_conf < min(conf_threshold, 0.50) and cp_text:
         yellow[COL_车牌] = f"车牌低置信({cp_conf:.2f})"
         pr_low_conf_fields.append("车号")
 
     # 司机姓名(源单无,固定填)
     r.司机姓名 = default_driver
 
-    # 毛/皮/净重: OCR 出来是 kg 整数,转吨
-    for src, dst_field, col in [
+    # 毛/皮/净重: OCR 出来是 kg 整数,转吨。
+    # 三者若相互印证(净重≈毛-皮),说明识别正确,不再因 0.7~0.85 的 OCR 置信度整表标黄;
+    # 仅在置信度极低(<0.50)或解析失败/数值矛盾时标黄。
+    # 注意:一致性校验必须放在字段赋值之后(旧版顺序颠倒导致校验恒不生效)。
+    WEIGHT_MIN, WEIGHT_MAX = 15000, 55000  # kg, 合理重量区间 15~55 吨
+    low_conf_limit = min(conf_threshold, 0.50)
+    weight_src = [
         ("毛重", "毛重_吨", COL_毛重),
         ("皮重", "皮重_吨", COL_皮重),
         ("净重", "净重_吨", COL_净重),
-    ]:
+    ]
+    for src, dst_field, col in weight_src:
         t, c = raw.get(src, ("", 0.0))
         n = _norm_num(t)
         if n is None:
             if t:
                 w.append(f"{src}解析失败: {t!r}")
             yellow[col] = f"{src}未识别"
+        elif not (WEIGHT_MIN <= n <= WEIGHT_MAX):
+            # 兜底裁剪有时会把编号/无关小数字灌进重量列,静默写入 0.03 这类错值
+            w.append(f"{src}数值异常: {n} kg, 已忽略")
+            yellow[col] = f"{src}数值异常({n})"
         else:
             setattr(r, dst_field, n / 1000.0)
-        if c < conf_threshold and t:
+
+    # 重量互推:三者缺一且另两者在合理区间时,按 净重=毛重-皮重 补上
+    def _sane(v):
+        return v is not None and 15 <= v <= 55
+
+    g, t, n = r.毛重_吨, r.皮重_吨, r.净重_吨
+    if _sane(g) and _sane(t) and not _sane(n):
+        r.净重_吨 = round(g - t, 2)
+        yellow.pop(COL_净重, None)
+        w.append("净重由 毛重-皮重 推算")
+    elif _sane(g) and _sane(n) and not _sane(t):
+        r.皮重_吨 = round(g - n, 2)
+        yellow.pop(COL_皮重, None)
+        w.append("皮重由 毛重-净重 推算")
+    elif _sane(t) and _sane(n) and not _sane(g):
+        r.毛重_吨 = round(t + n, 2)
+        yellow.pop(COL_毛重, None)
+        w.append("毛重由 皮重+净重 推算")
+
+    # 一致性校验: 净重 ≈ 毛重 - 皮重(允许 50kg 误差)
+    weights_ok = False
+    if all(_sane(v) for v in (r.毛重_吨, r.皮重_吨, r.净重_吨)):
+        expected = r.毛重_吨 - r.皮重_吨
+        if abs(expected - r.净重_吨) > 0.05:
+            w.append(f"净重 {r.净重_吨} 与 毛-皮={expected:.2f} 偏差大")
+            yellow[COL_净重] = f"净重不匹配(差 {r.净重_吨 - expected:+.2f})"
+        else:
+            weights_ok = True
+
+    # 低置信标黄:三者已相互印证时豁免
+    for src, dst_field, col in weight_src:
+        t, c = raw.get(src, ("", 0.0))
+        if c < low_conf_limit and t and not weights_ok:
             yellow[col] = f"{src}低置信({c:.2f})"
             pr_low_conf_fields.append(src)
 
-    # 一致性校验: 净重 ≈ 毛重 - 皮重(允许 1% 误差)
-    if r.毛重_吨 is not None and r.皮重_吨 is not None and r.净重_吨 is not None:
-        expected = r.毛重_吨 - r.皮重_吨
-        if abs(expected - r.净重_吨) > 0.05:  # 50kg 误差
-            w.append(f"净重 {r.净重_吨} 与 毛-皮={expected:.2f} 偏差大")
-            yellow[COL_净重] = f"净重不匹配(差 {r.净重_吨 - expected:+.2f})"
-
-    return ParseResult(record=r, warnings=w, yellow_marks=yellow, low_conf_fields=pr_low_conf_fields)
+    return ParseResult(record=r, warnings=w, yellow_marks=yellow,
+                       low_conf_fields=pr_low_conf_fields, raw_fields=dict(raw))
 
 
 def make_failed_record(target_date: date, reason: str = "识别失败") -> ParseResult:

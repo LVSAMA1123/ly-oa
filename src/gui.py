@@ -1,11 +1,15 @@
-"""极简配置 GUI:双击 exe 打开,配置数据源根目录、定时任务与手动执行.
+"""ly-OA 收料单日报工具 · 仪表盘风格 GUI.
 
-日报默认输出到各数据源目录(车间/日期)下;centralized 日报_dir 在配置中保留但不在 UI 暴露."""
+设计语言:左侧导航 + 顶栏 + 内容区,浅紫灰工作区 / 白色卡片 / 谷歌蓝主色.
+四个页面:仪表盘 / 照片整理 / 运行日志 / 配置.
+业务逻辑(跑昨天/指定日期/汇总/定时任务/通知)与原版本保持一致.
+"""
 from __future__ import annotations
 
 import configparser
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -19,17 +23,180 @@ from tkinter.scrolledtext import ScrolledText
 from .config import Config, base_dir
 from .notify import notify
 
+try:
+    from PIL import Image, ImageTk
+    _HAS_PIL = True
+except ImportError:
+    _HAS_PIL = False
+
 DEFAULT_TASK_NAME = "收料单日报"
 DEFAULT_TASK_TIME = "08:30"
 
+IMG_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
+# ------------------------------------------------------------------
+# 主题 Token(与设计稿一致)
+# ------------------------------------------------------------------
+class T:
+    BG = "#F7F8FC"            # 内容区底色
+    SIDEBAR = "#EEF1F8"       # 侧边栏
+    CARD = "#FFFFFF"          # 卡片
+    PRIMARY = "#1A73E8"       # 主色
+    PRIMARY_LT = "#E8F0FE"    # 主色浅底
+    SUCCESS = "#34A853"
+    SUCCESS_LT = "#E6F4EA"
+    WARN = "#FBBC04"
+    WARN_LT = "#FEF7E0"
+    DANGER = "#EA4335"
+    DANGER_LT = "#FCE8E6"
+    TEXT = "#202124"
+    TEXT2 = "#5F6368"
+    MUTED = "#9AA0A6"
+    BORDER = "#E8EAED"
+    DIVIDER = "#DDE2EC"
+    HOVER = "#F1F3F4"
+    CHIP = "#F8F9FA"
+
+    FONT = "Microsoft YaHei"
+    F_TITLE = (FONT, 16, "bold")
+    F_PAGE = (FONT, 15, "bold")
+    F_SUB = (FONT, 9)
+    F_TINY = (FONT, 8)
+    F_BODY = (FONT, 10)
+    F_LABEL = (FONT, 9)
+    F_KPI = (FONT, 22, "bold")
+    F_NAV = (FONT, 10)
+
+
+STATUS_COLORS = {
+    "idle": ("#E8F0FE", "#1A73E8"),
+    "running": ("#FEF7E0", "#8A6D00"),
+    "ok": ("#E6F4EA", "#1E7E34"),
+    "warn": ("#FEF7E0", "#8A6D00"),
+    "error": ("#FCE8E6", "#B3261E"),
+}
+
+# 运行记录结果徽章配色
+OUTCOME_COLORS = {
+    "ok":    (T.SUCCESS_LT, T.SUCCESS),
+    "warn":  (T.WARN_LT, "#8A6D00"),
+    "idle":  ("#EEF2F7", T.TEXT2),
+    "error": (T.DANGER_LT, T.DANGER),
+}
+
+
+def run_outcome(rec: dict, exit_code=None) -> tuple[str, str]:
+    """判定一次运行的真实结果,返回 (徽章文字, 颜色类型).
+
+    依据 main.py 的写入约定:
+      - [RUN] status="完成" 且 fail=0 且 yellow=0  → 成功完成(绿)
+      - [RUN] status="完成" 但 fail>0 或 yellow>0  → 部分异常(橙)
+      - [RUN] status="无输入"                       → 无输入(灰)
+      - 子进程退出码非 0/2 或 status 含失败/错误    → 执行失败(红)
+      - 退出码 2(有失败或标黄)                      → 部分异常(橙)
+    """
+    def _num(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return 0
+
+    fail, yellow = _num(rec.get("fail")), _num(rec.get("yellow"))
+    status = (rec.get("status") or "").strip()
+    sl = status.lower()
+
+    if exit_code is not None and exit_code not in (0, 2):
+        return "执行失败", "error"
+    if "无输入" in status or sl in ("no_input", "noinput", "empty"):
+        return "无输入", "idle"
+    if any(k in status for k in ("失败", "异常", "错误", "中断")) or sl in ("failed", "error", "exception"):
+        return "执行失败", "error"
+    if exit_code == 2:
+        return "部分异常", "warn"
+    if "成功" in status or "完成" in status or sl in ("ok", "success", "done"):
+        if fail > 0 or yellow > 0:
+            return "部分异常", "warn"
+        return "成功完成", "ok"
+    if fail > 0 or yellow > 0:
+        return "部分异常", "warn"
+    return "状态未知", "warn"
+
+
+def read_run_log_lines(log_path: Path, offset: int | None = None) -> list[str]:
+    """读取日志行;给定 offset 时只读该字节偏移之后新增的部分(即本次运行).
+
+    offset 取自子进程启动前的日志文件大小,因此同一天重复运行或只跑单个目录时,
+    不会把历史运行生成的 [OUTPUT] / 总计 串进来。
+    """
+    try:
+        if offset is None:
+            return log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with log_path.open("rb") as f:
+            f.seek(min(offset, log_path.stat().st_size))
+            tail = f.read().decode("utf-8", errors="replace")
+        if offset > 0:
+            tail = tail.lstrip("\r\n")
+            first, sep, rest = tail.partition("\n")
+            # 偏移恰好落在某行中间时,丢弃首段残行
+            if sep and not first.startswith("["):
+                tail = rest
+        return tail.splitlines()
+    except OSError:
+        return []
+
+
+# ------------------------------------------------------------------
+# 图标:从设计稿 SVG 渲染的白色透明 PNG,运行时按主题色染色后显示.
+# ------------------------------------------------------------------
+_ICON_CACHE: dict[tuple[str, str, int], object] = {}
+
+
+def _icon_file(name: str) -> Path | None:
+    """定位图标 PNG;打包模式从 _MEIPASS/assets/icons,源码模式从 src/assets/icons."""
+    if getattr(sys, "frozen", False):
+        root = Path(getattr(sys, "_MEIPASS", "."))
+    else:
+        root = Path(__file__).resolve().parent
+    p = root / "assets" / "icons" / f"{name}.png"
+    return p if p.exists() else None
+
+
+def draw_icon(c: tk.Canvas, name: str, color: str, cx: float, cy: float, size: int = 20):
+    """在 Canvas 坐标 (cx,cy) 绘制图标(按 color 染色),无 PNG 时回退为空心圆."""
+    if not _HAS_PIL:
+        return
+    key = (name, color, size)
+    photo = _ICON_CACHE.get(key)
+    if photo is None:
+        p = _icon_file(name)
+        if p is None:
+            return
+        try:
+            src = Image.open(p).convert("RGBA")
+            # 白色 PNG 只取 alpha 作为形状蒙版, RGB 换成目标色
+            rgb = tuple(int(color.lstrip("#")[i:i + 2], 16)
+                        for i in (0, 2, 4))
+            solid = Image.new("RGBA", src.size, rgb + (255,))
+            solid.putalpha(src.getchannel("A"))
+            solid = solid.resize((size, size), Image.LANCZOS)
+            photo = ImageTk.PhotoImage(solid)
+            _ICON_CACHE[key] = photo
+        except Exception:
+            return
+    if photo is not None:
+        c.create_image(cx, cy, image=photo, anchor="center")
+
+
+# ------------------------------------------------------------------
+# 可复用组件
+# ------------------------------------------------------------------
 class RoundedButton(tk.Canvas):
-    """自绘圆角按钮:支持 command、禁用(state)、hover 高亮."""
+    """自绘圆角按钮:command / state / hover 高亮."""
 
-    def __init__(self, parent, text="", command=None, *, bg="#4a90d9", fg="white",
-                 hover_bg=None, outline=None, width=110, height=34, radius=14,
-                 font=("Microsoft YaHei", 9, "bold")):
-        parent_bg = parent.cget("bg") or "#f5f6f8"
+    def __init__(self, parent, text="", command=None, *, bg=T.PRIMARY, fg="#FFFFFF",
+                 hover_bg=None, outline=None, width=110, height=34, radius=16,
+                 font=None, icon=None):
+        parent_bg = parent.cget("bg") or T.BG
         super().__init__(parent, width=width, height=height, bg=parent_bg,
                          highlightthickness=0, bd=0, cursor="hand2")
         self._text = text
@@ -38,47 +205,64 @@ class RoundedButton(tk.Canvas):
         self._fg = fg
         self._hover_bg = hover_bg or self._darken(bg)
         self._outline = outline
-        self._bw = width
-        self._bh = height
-        self._radius = radius
-        self._font = font
+        self._bw, self._bh, self._radius = width, height, radius
+        self._font = font or T.F_LABEL
         self._disabled = False
+        self._icon = icon
         self._draw()
         self.bind("<Button-1>", self._on_click)
         self.bind("<Enter>", lambda e: self._draw(self._hover_bg) if not self._disabled else None)
         self.bind("<Leave>", lambda e: self._draw(self._bg) if not self._disabled else None)
 
     @staticmethod
-    def _darken(hex_color, factor=0.82):
+    def _darken(hex_color, factor=0.85):
         c = hex_color.lstrip("#")
         try:
-            r = int(int(c[0:2], 16) * factor)
-            g = int(int(c[2:4], 16) * factor)
-            b = int(int(c[4:6], 16) * factor)
+            r, g, b = (int(int(c[i:i + 2], 16) * factor) for i in (0, 2, 4))
         except (ValueError, IndexError):
             return hex_color
         return f"#{r:02x}{g:02x}{b:02x}"
 
-    def _draw(self, fill=None):
-        self.delete("all")
-        if self._disabled:
-            fill = "#dfe4ea"
-            fg = "#a0a0a0"
-        else:
-            fill = fill or self._bg
-            fg = self._fg
-        x1, y1, x2, y2 = 1, 1, self._bw - 1, self._bh - 1
-        r = min(self._radius, (self._bh - 2) // 2)
+    def _round(self, x1, y1, x2, y2, r, **kw):
         pts = (x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
                x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
                x1, y2, x1, y2 - r, x1, y1 + r, x1, y1)
-        self.create_polygon(pts, smooth=True, fill=fill, outline=self._outline or fill)
-        self.create_text((x1 + x2) // 2, (y1 + y2) // 2, text=self._text,
-                         font=self._font, fill=fg)
+        return self.create_polygon(pts, smooth=True, **kw)
+
+    def _draw(self, fill=None):
+        self.delete("all")
+        if self._disabled:
+            fill, fg = "#DFE4EA", "#A0A0A0"
+        else:
+            fill, fg = fill or self._bg, self._fg
+        r = min(self._radius, (self._bh - 2) // 2)
+        self._round(1, 1, self._bw - 1, self._bh - 1, r,
+                    fill=fill, outline=self._outline or fill)
+        tx = (self._bw) // 2
+        if self._icon:
+            draw_icon(self, self._icon, fg, 18, self._bh // 2, 16)
+            tx = (self._bw + 22) // 2
+        self.create_text(tx, self._bh // 2, text=self._text, font=self._font, fill=fg)
 
     def _on_click(self, e):
         if not self._disabled and self._command:
             self._command()
+
+    def set_text(self, text):
+        self._text = text
+        self._draw()
+
+    def set_style(self, bg=None, fg=None, hover_bg=None, outline=None):
+        """动态切换按钮配色(用于选中/未选中态)."""
+        if bg is not None:
+            self._bg = bg
+        if fg is not None:
+            self._fg = fg
+        if hover_bg is not None:
+            self._hover_bg = hover_bg
+        if outline is not None:
+            self._outline = outline
+        self._draw()
 
     def config(self, **kw):
         if "state" in kw:
@@ -88,36 +272,699 @@ class RoundedButton(tk.Canvas):
             tk.Canvas.config(self, **kw)
 
 
+class NavItem(tk.Canvas):
+    """侧边栏导航项:选中态浅蓝胶囊 + 蓝色图标文字."""
+
+    def __init__(self, parent, key, icon, label, command, width=208, height=44):
+        super().__init__(parent, width=width, height=height, bg=T.SIDEBAR,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self.key = key
+        self._icon = icon
+        self._label = label
+        self._command = command
+        self._width, self._height = width, height
+        self._active = False
+        self.bind("<Button-1>", lambda e: self._command())
+        self.bind("<Enter>", lambda e: self._draw(hover=True))
+        self.bind("<Leave>", lambda e: self._draw())
+        self._draw()
+
+    def set_active(self, active: bool):
+        self._active = active
+        self._draw()
+
+    def _draw(self, hover=False):
+        self.delete("all")
+        fill = T.PRIMARY_LT if self._active else (T.HOVER if hover else T.SIDEBAR)
+        color = T.PRIMARY if self._active else T.TEXT2
+        draw_icon(self, self._icon, color, 26, self._height // 2, 20)
+        self.create_text(52, self._height // 2, text=self._label,
+                         font=(T.FONT, 11, "bold" if self._active else "normal"),
+                         fill=color, anchor="w")
+        if self._active:
+            self.create_rectangle(0, 8, 4, self._height - 8, fill=T.PRIMARY, outline="")
+
+
+def _round_rect_pts(x1, y1, x2, y2, r):
+    """圆角矩形的平滑多边形顶点(沿用按钮的圆角画法)."""
+    r = max(0, min(r, (x2 - x1) // 2, (y2 - y1) // 2))
+    return (x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1)
+
+
+def round_rect(cv: tk.Canvas, x1, y1, x2, y2, r, fill, outline=None, width=1, tag=None):
+    """在 Canvas 上画圆角矩形."""
+    kw = dict(fill=fill)
+    if outline:
+        kw.update(outline=outline, width=width)
+    if tag:
+        kw["tags"] = tag
+    return cv.create_polygon(_round_rect_pts(x1, y1, x2, y2, r), smooth=True, **kw)
+
+
+def round_panel(parent, fill, outline=None, radius=18) -> tk.Frame:
+    """圆角矩形容器:外层 Frame 内垫一层 Canvas 画圆角底,子控件照常 pack."""
+    parent_bg = parent.cget("bg") or T.BG
+    f = tk.Frame(parent, bg=fill, bd=0, highlightthickness=0)
+    cv = tk.Canvas(f, bg=parent_bg, highlightthickness=0, bd=0)
+    cv.place(x=0, y=0, relwidth=1, relheight=1)
+
+    def _paint(e=None):
+        w, h = cv.winfo_width(), cv.winfo_height()
+        if w < 4 or h < 4:
+            return
+        cv.delete("panelbg")
+        round_rect(cv, 0, 0, w - 1, h - 1, radius, fill, outline,
+                   1 if outline else 0, "panelbg")
+
+    cv.bind("<Configure>", _paint)
+    f._round_cv = cv  # 保持引用
+    return f
+
+
+class RoundScrollbar(tk.Canvas):
+    """圆角胶囊滚动条:轨道圆角浅灰 + 圆角滑块,兼容 yview / yscrollcommand."""
+
+    def __init__(self, parent, command=None, width=12):
+        parent_bg = parent.cget("bg") or T.CARD
+        super().__init__(parent, width=width, height=10, bg=parent_bg,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._command = command
+        self._first, self._last = 0.0, 1.0
+        self._hover = False
+        self._dragging = False
+        self._start_y = 0
+        self._start_moveto = 0.0
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", lambda e: setattr(self, "_dragging", False))
+
+    def set(self, first, last):
+        self._first, self._last = float(first), float(last)
+        self._draw()
+
+    def _set_hover(self, on: bool) -> None:
+        self._hover = on
+        self._draw()
+
+    def _geom(self):
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 6 or h < 12:
+            return None
+        x1, x2 = 2, w - 2
+        span = max(1e-6, self._last - self._first)
+        denom = max(1e-6, 1.0 - span)
+        if span >= 0.9999:
+            return (x1, x2, 2, h - 2, None, denom)
+        th = max(28, int((h - 4) * span))
+        top = 2 + int((h - 4 - th) * (self._first / denom))
+        return (x1, x2, 2, h - 2, (top, top + th), denom)
+
+    def _draw(self):
+        self.delete("all")
+        g = self._geom()
+        if not g:
+            return
+        x1, x2, y1, y2, thumb, _ = g
+        r = min(5, (x2 - x1) // 2)
+        round_rect(self, x1, y1, x2, y2, r, "#EDF0F6", None)
+        if thumb:
+            color = "#9FB5D6" if (self._hover or self._dragging) else "#C5D0E0"
+            round_rect(self, x1, thumb[0], x2, thumb[1], r, color, None)
+
+    def _on_press(self, e):
+        g = self._geom()
+        if not g or g[4] is None:
+            return
+        top, bottom = g[4]
+        span = self._last - self._first
+        denom = max(1e-6, 1.0 - span)
+        self._start_y = e.y
+        self._start_moveto = self._first / denom
+        self._dragging = True
+        if not (top <= e.y <= bottom):
+            page = min(0.25, max(span * 0.8, 0.02))
+            self._start_moveto = max(0.0, min(1.0,
+                self._start_moveto + (-page if e.y < top else page)))
+            if self._command:
+                self._command("moveto", self._start_moveto)
+        self._draw()
+
+    def _on_drag(self, e):
+        if not self._dragging:
+            return
+        h = max(1, self.winfo_height() - 4)
+        val = max(0.0, min(1.0, self._start_moveto + (e.y - self._start_y) / h))
+        if self._command:
+            self._command("moveto", val)
+
+
+class RoundListbox(tk.Frame):
+    """圆角列表:圆角行卡片 + 文件夹图标 + 选中蓝条 + 圆角滚动条.
+    兼容 Listbox 的 insert/delete/get/curselection/size 接口.
+    """
+
+    def __init__(self, parent, height=8):
+        super().__init__(parent, bg=T.CARD, bd=0, highlightthickness=0)
+        self._items: list[str] = []
+        self._sel: tuple[int, ...] = ()
+        self._row_h, self._gap, self._pad = 34, 4, 8
+        self._height = height
+        body = tk.Frame(self, bg=T.CARD)
+        body.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(body, bg="#F8F9FA", highlightthickness=0, bd=0,
+                                height=height * (self._row_h + self._gap) + 16)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self._sb = RoundScrollbar(body, command=self.canvas.yview)
+        self._sb.pack(side="right", fill="y", padx=(4, 0))
+        self.canvas.config(yscrollcommand=self._sb.set)
+        self.canvas.bind("<Configure>", lambda e: self._draw())
+        self.canvas.bind("<Button-1>", self._on_click)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+
+    def _draw(self):
+        c = self.canvas
+        c.delete("all")
+        w = c.winfo_width()
+        if w < 40:
+            return
+        pad = self._pad
+        for i, item in enumerate(self._items):
+            y1 = 8 + i * (self._row_h + self._gap)
+            y2 = y1 + self._row_h
+            sel = i in self._sel
+            round_rect(c, pad, y1, w - pad, y2, 10,
+                       T.PRIMARY_LT if sel else T.CARD,
+                       T.PRIMARY if sel else T.BORDER, 1)
+            if sel:
+                c.create_rectangle(pad + 2, y1 + 8, pad + 6, y2 - 8,
+                                   fill=T.PRIMARY, outline="")
+            draw_icon(c, "folder", T.PRIMARY if sel else T.MUTED,
+                      pad + 22, (y1 + y2) // 2, 16)
+            c.create_text(pad + 38, (y1 + y2) // 2, text=item, anchor="w",
+                          font=T.F_BODY, fill=T.PRIMARY if sel else T.TEXT)
+        total = 16 + len(self._items) * (self._row_h + self._gap)
+        c.config(scrollregion=(0, 0, w, max(total, c.winfo_height())))
+
+    def _on_wheel(self, e):
+        sr = self.canvas.cget("scrollregion")
+        total = float(sr.split()[3]) if sr else float(max(1, self.canvas.winfo_height()))
+        first = self.canvas.yview()[0]
+        self.canvas.yview_moveto(max(0.0, min(1.0, first - e.delta / max(1.0, total))))
+
+    def _on_click(self, e):
+        sr = self.canvas.cget("scrollregion")
+        off = float(sr.split()[3]) * self.canvas.yview()[0] if sr else 0.0
+        y = e.y + off - 8
+        step = self._row_h + self._gap
+        idx = int(y // step)
+        if 0 <= idx < len(self._items) and y % step <= self._row_h:
+            self._sel = (idx,)
+            self._draw()
+            self.event_generate("<<ListboxSelect>>")
+
+    def insert(self, index, item):
+        pos = len(self._items) if str(index) == "end" else int(index)
+        self._items.insert(pos, str(item))
+        self._draw()
+
+    def delete(self, first, last=None):
+        f = len(self._items) if str(first) == "end" else int(first)
+        l = f if last is None else (len(self._items) if str(last) == "end" else int(last))
+        del self._items[f:l + 1]
+        self._sel = ()
+        self._draw()
+
+    def get(self, first, last=None):
+        f = len(self._items) - 1 if str(first) == "end" else int(first)
+        if f < 0 or f >= len(self._items):
+            return "" if last is None else ()
+        l = f if last is None else (len(self._items) - 1 if str(last) == "end" else int(last))
+        return self._items[f] if last is None else tuple(self._items[f:l + 1])
+
+    def curselection(self):
+        return self._sel
+
+    def size(self):
+        return len(self._items)
+
+    def selection_clear(self, *args):
+        self._sel = ()
+        self._draw()
+
+
+class RoundEntry(tk.Frame):
+    """圆角输入框:浅灰圆角底 + 无边框 Entry,聚焦时蓝色描边."""
+
+    def __init__(self, parent, width=10, font=None, justify="center"):
+        super().__init__(parent, bg=parent.cget("bg") or T.CARD,
+                         bd=0, highlightthickness=0)
+        self._wrap = round_panel(self, "#F8F9FA", T.BORDER, 10)
+        self._wrap.pack(ipadx=8, ipady=5)
+        self.entry = tk.Entry(self._wrap, width=width, font=font or (T.FONT, 11),
+                              justify=justify,
+                              relief="flat", bd=0, bg="#F8F9FA", fg=T.TEXT,
+                              insertbackground=T.PRIMARY, highlightthickness=0)
+        self.entry.pack()
+        self.entry.bind("<FocusIn>", lambda e: self._border(T.PRIMARY))
+        self.entry.bind("<FocusOut>", lambda e: self._border(T.BORDER))
+
+    def _border(self, color):
+        cv = getattr(self._wrap, "_round_cv", None)
+        if cv is not None and cv.winfo_width() > 4:
+            cv.delete("panelbg")
+            round_rect(cv, 0, 0, cv.winfo_width() - 1, cv.winfo_height() - 1,
+                       10, "#F8F9FA", color, 1, "panelbg")
+
+    def get(self):
+        return self.entry.get()
+
+    def delete(self, *args):
+        return self.entry.delete(*args)
+
+    def insert(self, *args):
+        return self.entry.insert(*args)
+
+
+class RoundToggle(tk.Canvas):
+    """圆角勾选开关,与 BooleanVar 双向同步."""
+
+    def __init__(self, parent, text="", variable=None, font=None, width=172, height=32):
+        super().__init__(parent, width=width, height=height,
+                         bg=parent.cget("bg") or T.CARD,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._text = text
+        self._var = variable
+        self._font = font or (T.FONT, 10)
+        self._cw, self._ch = width, height
+        self._hover = False
+        if variable is not None:
+            variable.trace_add("write", lambda *a: self._draw())
+        self.bind("<Button-1>", lambda e: self._toggle())
+        self.bind("<Enter>", lambda e: self._hover_on(True))
+        self.bind("<Leave>", lambda e: self._hover_on(False))
+        self._draw()
+
+    def _toggle(self):
+        if self._var is not None:
+            self._var.set(not self._var.get())
+        self._draw()
+
+    def _hover_on(self, on):
+        self._hover = on
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        on = bool(self._var.get()) if self._var is not None else False
+        y1, y2 = (self._ch - 18) // 2, (self._ch + 18) // 2
+        round_rect(self, 2, y1, 20, y2, 6,
+                   T.PRIMARY if on else ("#FFFFFF" if self._hover else "#F8F9FA"),
+                   T.PRIMARY if on else T.BORDER, 1)
+        if on:
+            draw_icon(self, "check", "#FFFFFF", 11, self._ch // 2, 12)
+        self.create_text(30, self._ch // 2, text=self._text, anchor="w",
+                         font=self._font, fill=T.PRIMARY if on else T.TEXT2)
+
+
+class RoundCombo(tk.Canvas):
+    """圆角下拉选择器:圆角胶囊 + 下拉箭头 + 圆角浮动列表."""
+
+    def __init__(self, parent, values=(), width=54, height=30, font=None):
+        super().__init__(parent, width=width, height=height,
+                         bg=parent.cget("bg") or T.CARD,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._values = list(values)
+        self._value = self._values[0] if self._values else ""
+        self._font = font or (T.FONT, 10, "bold")
+        self._cw, self._ch = width, height
+        self._pop = None
+        self._offset = 0
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Button-1>", lambda e: self._open())
+
+    def get(self):
+        return self._value
+
+    def set(self, value):
+        self._value = str(value)
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 10:
+            return
+        round_rect(self, 1, 1, w - 2, h - 2, 10, T.CHIP, T.BORDER, 1)
+        self.create_text((w - 20) // 2, h // 2, text=self._value, anchor="center",
+                         font=self._font, fill=T.TEXT)
+        self.create_polygon(w - 16, h // 2 - 2, w - 8, h // 2 - 2,
+                            w - 12, h // 2 + 3, fill=T.TEXT2)
+
+    def _open(self):
+        if self._pop is not None or not self._values:
+            return
+        if self._value in self._values:
+            self._offset = max(0, self._values.index(self._value) - 2)
+        pop = tk.Toplevel(self)
+        pop.overrideredirect(True)
+        pop.configure(bg=T.BG)
+        self._pop = pop
+        vis = min(6, len(self._values))
+        w = max(64, self.winfo_width())
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + 2
+        pop.geometry(f"{w}x{vis * 28 + 12}+{x}+{y}")
+        cv = tk.Canvas(pop, bg=T.BG, highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
+
+        def paint():
+            cv.delete("all")
+            pw = cv.winfo_width()
+            for j in range(vis):
+                idx = self._offset + j
+                if idx >= len(self._values):
+                    break
+                y1 = 6 + j * 28
+                sel = (self._values[idx] == self._value)
+                round_rect(cv, 4, y1, pw - 4, y1 + 26, 8,
+                           T.PRIMARY_LT if sel else T.CARD, None)
+                cv.create_text(pw // 2, y1 + 13, text=self._values[idx], anchor="center",
+                               font=(T.FONT, 10), fill=T.PRIMARY if sel else T.TEXT)
+
+        def close(*args):
+            if self._pop is pop:
+                self._pop = None
+                try:
+                    pop.destroy()
+                except tk.TclError:
+                    pass
+
+        def on_wheel(e):
+            max_off = max(0, len(self._values) - vis)
+            self._offset = max(0, min(max_off, self._offset - (1 if e.delta > 0 else -1)))
+            paint()
+
+        def on_click(e):
+            idx = self._offset + int((e.y - 6) // 28)
+            if 0 <= idx < len(self._values):
+                self.set(self._values[idx])
+            close()
+
+        cv.bind("<Configure>", lambda e: paint())
+        cv.bind("<Button-1>", on_click)
+        cv.bind("<MouseWheel>", on_wheel)
+        pop.bind("<FocusOut>", close)
+        pop.bind("<Escape>", close)
+        pop.focus_force()
+
+
+class RoundBadge(tk.Canvas):
+    """圆角状态胶囊,兼容 Label 的 config(text=, bg=, fg=)."""
+
+    def __init__(self, parent, text="", bg="#EEF2F7", fg=T.TEXT2, font=None):
+        super().__init__(parent, height=24, bg=parent.cget("bg") or T.CARD,
+                         highlightthickness=0, bd=0)
+        self._text, self._bg, self._fg = text, bg, fg
+        self._font = font or T.F_LABEL
+        self.bind("<Configure>", lambda e: self._draw())
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w = max(58, 30 + len(self._text) * 11)
+        self.configure(width=w)
+        round_rect(self, 0, 0, w - 1, 23, 10, self._bg, None)
+        self.create_text(w // 2, 12, text=self._text, font=self._font, fill=self._fg)
+
+    def config(self, **kw):
+        changed = False
+        for k in ("text", "bg", "fg"):
+            if k in kw:
+                setattr(self, "_" + k, kw.pop(k))
+                changed = True
+        if kw:
+            super().config(**kw)
+        if changed:
+            self._draw()
+
+
+def card(parent) -> tk.Frame:
+    """圆角矩形白底卡片."""
+    return round_panel(parent, T.CARD, T.BORDER, 18)
+
+
+def icon_chip(parent, icon, icon_bg, icon_color, size=34, icon_size=20, **pack_kw):
+    """圆角图标底块:透明 Canvas 上画圆角色块,再叠图标."""
+    parent_bg = parent.cget("bg") or T.CARD
+    cv = tk.Canvas(parent, width=size, height=size, bg=parent_bg, highlightthickness=0)
+    round_rect(cv, 0, 0, size - 1, size - 1, 12, icon_bg, None)
+    draw_icon(cv, icon, icon_color, size / 2, size / 2, icon_size)
+    cv.pack(**pack_kw)
+    return cv
+
+
+def card_head(parent, icon, icon_bg, icon_color, title, subtitle=""):
+    """统一圆角卡片标题:圆角图标底 + 标题 + 副标题."""
+    row = tk.Frame(parent, bg=T.CARD)
+    row.pack(fill="x", padx=16, pady=(14, 10))
+    icon_chip(row, icon, icon_bg, icon_color, 30, 16, side="left", padx=(0, 10))
+    tx = tk.Frame(row, bg=T.CARD)
+    tx.pack(side="left", fill="x", expand=True)
+    tk.Label(tx, text=title, font=(T.FONT, 12, "bold"), fg=T.TEXT, bg=T.CARD).pack(anchor="w")
+    if subtitle:
+        tk.Label(tx, text=subtitle, font=T.F_TINY, fg=T.MUTED, bg=T.CARD).pack(anchor="w")
+    return row
+
+
+class AppDialog(tk.Toplevel):
+    """统一圆角卡片风格弹窗:标题栏 + 图标徽章 + 自定义内容 + 圆角按钮.
+
+    用法:
+        d = AppDialog(root, "标题", kind="info")
+        d.add_text("内容")
+        d.add_button("确定", d.close, primary=True)
+        d.show()
+    """
+
+    KIND = {
+        "info":    ("bell",  T.PRIMARY, T.PRIMARY_LT),
+        "success": ("check", T.SUCCESS, T.SUCCESS_LT),
+        "warning": ("clock", "#E09F00", T.WARN_LT),
+        "error":   ("help",  T.DANGER,  T.DANGER_LT),
+        "confirm": ("help",  T.PRIMARY, T.PRIMARY_LT),
+    }
+
+    def __init__(self, parent, title, kind="info", width=420):
+        super().__init__(parent)
+        self.title(title)
+        self.transient(parent)
+        self.resizable(False, False)
+        self.configure(bg=T.BG)
+        self.withdraw()
+        self._width = width
+        self._result = None
+        icon, color, bg = self.KIND.get(kind, self.KIND["info"])
+
+        outer = tk.Frame(self, bg=T.BG)
+        outer.pack(fill="both", expand=True)
+
+        panel = round_panel(outer, T.CARD, T.BORDER, 18)
+        panel.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # 标题行
+        head = tk.Frame(panel, bg=T.CARD)
+        head.pack(fill="x", padx=20, pady=(18, 10))
+        icon_chip(head, icon, bg, color, 38, 20, side="left", padx=(0, 12))
+        tx = tk.Frame(head, bg=T.CARD)
+        tx.pack(side="left", fill="x", expand=True)
+        tk.Label(tx, text=title, font=(T.FONT, 13, "bold"), fg=T.TEXT,
+                 bg=T.CARD, anchor="w").pack(fill="x")
+        self._subtitle = tk.Label(tx, text="", font=T.F_TINY, fg=T.MUTED,
+                                  bg=T.CARD, anchor="w")
+        self._subtitle.pack(fill="x")
+
+        # 分隔线
+        sep = tk.Frame(panel, bg=T.DIVIDER, height=1)
+        sep.pack(fill="x", padx=20)
+
+        self.body = tk.Frame(panel, bg=T.CARD)
+        self.body.pack(fill="both", expand=True, padx=20, pady=(14, 10))
+
+        self._btnbar = tk.Frame(panel, bg=T.CARD)
+        self._btnbar.pack(fill="x", padx=20, pady=(4, 18))
+        self.bind("<Escape>", lambda e: self.close())
+
+    def set_subtitle(self, text):
+        self._subtitle.config(text=text)
+
+    def add_text(self, text, color=T.TEXT2):
+        tk.Label(self.body, text=text, font=T.F_BODY, fg=color, bg=T.CARD,
+                 justify="left", anchor="w", wraplength=self._width - 64).pack(fill="x")
+        return self.body
+
+    def add_entry(self, label, default="", width=22, label_width=10):
+        """统一风格的输入行:浅灰圆润底 + 细描边."""
+        row = tk.Frame(self.body, bg=T.CARD)
+        row.pack(fill="x", pady=4)
+        tk.Label(row, text=label, font=T.F_LABEL, fg=T.TEXT2, bg=T.CARD,
+                 width=label_width, anchor="e").pack(side="left", padx=(0, 10))
+        ent = tk.Entry(row, font=T.F_BODY, width=width, relief="flat",
+                       bg=T.CHIP, fg=T.TEXT, insertbackground=T.PRIMARY,
+                       bd=0, highlightthickness=1, highlightbackground=T.BORDER,
+                       highlightcolor=T.PRIMARY)
+        ent.pack(side="left", ipady=4)
+        ent.insert(0, default)
+        return ent
+
+    def add_combo(self, label, values, default="", width=18, label_width=10):
+        row = tk.Frame(self.body, bg=T.CARD)
+        row.pack(fill="x", pady=4)
+        tk.Label(row, text=label, font=T.F_LABEL, fg=T.TEXT2, bg=T.CARD,
+                 width=label_width, anchor="e").pack(side="left", padx=(0, 10))
+        cb = ttk.Combobox(row, values=values, width=width, state="readonly")
+        cb.set(default)
+        cb.pack(side="left")
+        return cb
+
+    def add_note(self, text):
+        tk.Label(self.body, text=text, font=T.F_TINY, fg=T.MUTED, bg=T.CARD,
+                 anchor="w", justify="left", wraplength=self._width - 64).pack(fill="x", pady=(8, 0))
+
+    def add_scroll_text(self, text, height=12):
+        """统一风格的可滚动清单区域(用于较长的结果列表)."""
+        box = tk.Frame(self.body, bg=T.CHIP, highlightthickness=1,
+                       highlightbackground=T.BORDER)
+        box.pack(fill="both", expand=True)
+        inner = tk.Frame(box, bg=T.CHIP)
+        inner.pack(fill="both", expand=True, padx=(10, 2), pady=8)
+        txt = tk.Text(inner, font=T.F_TINY, bg=T.CHIP, fg=T.TEXT2,
+                      relief="flat", wrap="none", height=height,
+                      highlightthickness=0)
+        txt.pack(side="left", fill="both", expand=True)
+        sb = RoundScrollbar(inner, command=txt.yview)
+        sb.pack(side="right", fill="y", padx=(4, 0))
+        txt.config(yscrollcommand=sb.set)
+        txt.insert("1.0", text)
+        txt.config(state="disabled")
+        return txt
+
+    def add_button(self, text, command=None, primary=False, width=88):
+        if primary:
+            return RoundedButton(self._btnbar, text, command or self.close,
+                                 bg=T.PRIMARY, width=width, height=34).pack(side="right", padx=(8, 0))
+        return RoundedButton(self._btnbar, text, command or self.close,
+                             bg="#EEF2F7", fg=T.TEXT2, hover_bg="#D9E2EE",
+                             outline="#CCD5E0", width=width, height=34).pack(side="right", padx=(8, 0))
+
+    def close(self, result=None):
+        self._result = result
+        self.destroy()
+
+    def show(self):
+        """居中显示并等待关闭,返回结果值."""
+        self.update_idletasks()
+        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+        pw = self.master.winfo_width() or 1280
+        ph = self.master.winfo_height() or 800
+        x = self.master.winfo_rootx() + max(0, (pw - w) // 2)
+        y = self.master.winfo_rooty() + max(0, (ph - h) // 2)
+        self.geometry(f"+{x}+{y}")
+        self.deiconify()
+        self.grab_set()
+        self.wait_window()
+        return self._result
+
+
+def app_msg(parent, title, text, kind="info", confirm=False):
+    """风格统一的消息框,替代系统 messagebox. confirm=True 时返回 True/False."""
+    d = AppDialog(parent, title, kind=("confirm" if confirm else kind))
+    d.add_text(text)
+    if confirm:
+        d.add_button("取消", lambda: d.close(False))
+        d.add_button("确定", lambda: d.close(True), primary=True)
+        return bool(d.show())
+    d.add_button("知道了", lambda: d.close(), primary=True)
+    d.show()
+    return True
+
+
+def page_header(parent, title, subtitle=""):
+    head = tk.Frame(parent, bg=T.BG)
+    head.pack(fill="x", pady=(0, 8))
+    if title:
+        tk.Label(head, text=title, font=T.F_PAGE, fg=T.TEXT, bg=T.BG).pack(anchor="w")
+    if subtitle:
+        tk.Label(head, text=subtitle, font=T.F_SUB, fg=T.MUTED, bg=T.BG).pack(anchor="w")
+
+
+def kpi_card(parent, label, value, unit, trend, icon, icon_bg, icon_color,
+             trend_color=T.SUCCESS, width=None):
+    c = card(parent)
+    c.pack(side="left", fill="both", expand=True, padx=(0, 12))
+    pad = 16
+    top = tk.Frame(c, bg=T.CARD)
+    top.pack(fill="x", padx=pad, pady=(14, 0))
+    tk.Label(top, text=label, font=T.F_LABEL, fg=T.TEXT2, bg=T.CARD).pack(side="left")
+    icon_chip(top, icon, icon_bg, icon_color, 34, 20, side="right")
+    mid = tk.Frame(c, bg=T.CARD)
+    mid.pack(fill="x", padx=pad, pady=(10, 0))
+    val_lbl = tk.Label(mid, text=value, font=T.F_KPI, fg=T.TEXT, bg=T.CARD)
+    val_lbl.pack(side="left")
+    tk.Label(mid, text=unit, font=T.F_LABEL, fg=T.MUTED, bg=T.CARD).pack(side="left", padx=(4, 0), pady=(8, 0))
+    trend_lbl = tk.Label(c, text=trend, font=T.F_TINY, fg=trend_color, bg=T.CARD)
+    trend_lbl.pack(anchor="w", padx=pad, pady=(4, 14))
+    # 保存直接引用: card() 内含圆角背景 Canvas, winfo_children() 索引会偏移,
+    # 刷新数值时不能再用固定下标定位标签.
+    c._kpi_val = val_lbl
+    c._kpi_trend = trend_lbl
+    return c
+
+
+# ------------------------------------------------------------------
+# 主应用
+# ------------------------------------------------------------------
 class ConfigApp:
+    PAGES = [
+        ("dashboard", "dashboard", "仪表盘"),
+        ("photos", "photos", "照片整理"),
+        ("logs", "logs", "运行日志"),
+        ("settings", "settings", "配置"),
+    ]
+
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("ly-OA 收料单日报工具")
-        self.root.geometry("860x480")
-        self.root.minsize(700, 440)
-        self.root.resizable(True, True)
+        self.root.geometry("1280x800")
+        self.root.minsize(1080, 680)
+        self.root.configure(bg=T.BG)
 
         self.cfg_path = base_dir() / "config.ini"
         self.cp = configparser.ConfigParser()
         self._load_config()
 
-        # 手动运行相关的状态
         self._running_proc: subprocess.Popen | None = None
         self._running_lock = threading.Lock()
-
-        # 缓存:定时任务状态(30 秒),避免每次点选项卡都起子进程
         self._task_cache: tuple[float, bool] = (0.0, False)
         self._task_querying = threading.Event()
+        self._current_page = "dashboard"
+        self._nav_items: dict[str, NavItem] = {}
+        self._pages: dict[str, tk.Frame] = {}
 
-        # 按钮引用(供 _set_running 统一禁用/恢复)
-        self.run_yesterday_btn = None
-        self.run_day_btn = None
-        self.summary_btn = None
-        self.save_btn = None
+        # 运行相关按钮引用
+        self.run_btns: list = []
 
+        self._init_style()
         self._build_ui()
-        self._refresh_inputs()
         self._set_status("就绪", "idle")
+        self.show_page("dashboard")
+        threading.Thread(target=self._prefetch_task_status, daemon=True).start()
 
+    # ---------------- 配置读取 ----------------
     def _load_config(self) -> None:
         if self.cfg_path.exists():
             self.cp.read(self.cfg_path, encoding="utf-8")
@@ -125,426 +972,1263 @@ class ConfigApp:
             self._create_default_config()
 
     def _create_default_config(self) -> None:
+        # 优先使用真实业务模板;只有该模板不存在时才退回仓库附带的空白示例模板
+        real_tpl = base_dir() / "参考模板" / "华美石膏填埋日统计表0809.xlsx"
+        ref = ("./参考模板/华美石膏填埋日统计表0809.xlsx" if real_tpl.exists()
+               else "./参考模板/固废填埋日统计表0809.xlsx")
         self.cp["paths"] = {
-            "reference_xlsx": "./参考模板/固废填埋日统计表0809.xlsx",
+            "reference_xlsx": ref,
             "template": "./template.json",
             "log_dir": "./logs",
-            "input_roots": "./示例车间A, ./示例车间B",
+            "input_roots": "./环保车间, ./六车间",
+            "photo_dirs": "",
         }
-        self.cp["ocr"] = {"confidence_threshold": "0.85"}
+        self.cp["ocr"] = {"confidence_threshold": "0.85", "workers": "8"}
         self.cp["driver"] = {"default_driver_name": ""}
-
-    # ---------------- 仪表盘配色 ----------------
-    C_BG = "#f5f6f8"            # 内容区底色
-    C_CARD = "#ffffff"          # 卡片底色
-    C_SIDEBAR = "#2c3e50"       # 侧边栏
-    C_SIDEBAR_ACTIVE = "#4a90d9"
-    C_PRIMARY = "#4a90d9"
-    C_SUCCESS = "#5cb85c"
-    C_WARN = "#f0ad4e"
-    C_DANGER = "#d9534f"
-
-    _STATUS_COLORS = {
-        "idle": ("#eef2f7", "#33475b"),
-        "running": ("#fff3cd", "#8a6d00"),
-        "ok": ("#e6f4ea", "#1e7e34"),
-        "warn": ("#fff3cd", "#8a6d00"),
-        "error": ("#fdecea", "#b3261e"),
-    }
+        self.cp["gui"] = {"auto_open_excel": "true"}
 
     def _init_style(self) -> None:
-        """统一主题与配色."""
         style = ttk.Style()
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        self.root.option_add("*Font", ("Microsoft YaHei", 9))
-        style.configure("Title.TLabel", font=("Microsoft YaHei", 16, "bold"), foreground="#1f3a5f")
-        style.configure("Page.TLabel", font=("Microsoft YaHei", 14, "bold"), foreground="#1f3a5f")
-        style.configure("Hint.TLabel", foreground="#8a8a8a", font=("Microsoft YaHei", 8))
-        style.configure("TLabelframe.Label", font=("Microsoft YaHei", 9, "bold"), foreground="#33475b")
-        style.configure("Primary.TButton", foreground="white", background=self.C_PRIMARY,
-                        font=("Microsoft YaHei", 9), padding=(14, 6))
-        style.map("Primary.TButton",
-                  background=[("active", "#3d7fc4"), ("disabled", "#b9cfe8")],
-                  foreground=[("disabled", "#eef4fb")])
-        style.configure("Success.TButton", foreground="white", background=self.C_SUCCESS,
-                        font=("Microsoft YaHei", 9), padding=(14, 6))
-        style.map("Success.TButton",
-                  background=[("active", "#4cae4c"), ("disabled", "#aed9ae")],
-                  foreground=[("disabled", "#f0faf0")])
-        # 通用按钮:统一内边距与字体,避免默认灰
-        style.configure("TButton", padding=(12, 6), font=("Microsoft YaHei", 9))
-        style.map("TButton",
-                  background=[("active", "#e6eef8"), ("disabled", "#f0f0f0")],
-                  foreground=[("disabled", "#a0a0a0")])
-        # 浅色次级按钮(添加/删除/打开目录/帮助)
-        style.configure("Ghost.TButton", foreground="#33475b", background="#f5f7fa")
-        style.map("Ghost.TButton",
-                  background=[("active", "#e6eef8"), ("disabled", "#f5f7fa")],
-                  foreground=[("disabled", "#a0a0a0")])
-        # 输入框/下拉框/复选
+        self.root.option_add("*Font", (T.FONT, 9))
         style.configure("TEntry", padding=(6, 4))
         style.configure("TCombobox", padding=(4, 3))
-        style.configure("TCheckbutton", font=("Microsoft YaHei", 9))
-
-    def _set_status(self, text: str, kind: str = "idle") -> None:
-        """更新状态栏文字与配色(kind: idle/running/ok/warn/error)."""
-        bg, fg = self._STATUS_COLORS.get(kind, self._STATUS_COLORS["idle"])
-        self.status_var.set(text)
-        self.status_bar.config(bg=bg, fg=fg)
+        style.configure("TCheckbutton", font=(T.FONT, 10), background=T.CARD)
+        style.configure("Treeview", font=(T.FONT, 9), rowheight=30,
+                        background=T.CARD, fieldbackground=T.CARD, foreground=T.TEXT)
+        style.configure("Treeview.Heading", font=(T.FONT, 9, "bold"),
+                        background="#F8F9FA", foreground=T.TEXT2)
+        style.map("Treeview", background=[("selected", T.PRIMARY_LT)])
+        style.configure("TScrollbar", background="#E8EAED")
 
     def _rbtn(self, parent, text, command, kind="ghost", width=110, height=34):
-        """创建自绘圆角按钮."""
-        pal = {
-            "primary": ("#4a90d9", "#ffffff"),
-            "success": ("#5cb85c", "#ffffff"),
-            "ghost": ("#eef2f7", "#33475b", "#d9e2ee"),
-        }
-        if kind == "ghost":
-            bg, fg, hov = pal["ghost"]
-            return RoundedButton(parent, text, command, bg=bg, fg=fg,
-                                 hover_bg=hov, outline="#ccd5e0",
-                                 width=width, height=height)
-        bg, fg = pal[kind]
-        return RoundedButton(parent, text, command, bg=bg, fg=fg,
-                             width=width, height=height)
+        """创建统一风格的圆角按钮."""
+        if kind == "primary":
+            return RoundedButton(parent, text, command, bg=T.PRIMARY, fg="#FFFFFF",
+                                 width=width, height=height, font=T.F_LABEL)
+        if kind == "success":
+            return RoundedButton(parent, text, command, bg=T.SUCCESS, fg="#FFFFFF",
+                                 width=width, height=height, font=T.F_LABEL)
+        if kind == "danger":
+            return RoundedButton(parent, text, command, bg=T.DANGER, fg="#FFFFFF",
+                                 width=width, height=height, font=T.F_LABEL)
+        return RoundedButton(parent, text, command, bg="#EEF2F7", fg=T.TEXT2,
+                             hover_bg="#D9E2EE", outline="#CCD5E0",
+                             width=width, height=height, font=T.F_LABEL)
 
-    # ---------------- 页面骨架 ----------------
-
-    def _card(self, parent) -> tk.Frame:
-        """白色卡片(浅灰细边框)."""
-        return tk.Frame(parent, bg=self.C_CARD, bd=0,
-                        highlightbackground="#d5dbe3", highlightcolor="#d5dbe3",
-                        highlightthickness=1)
-
-    def _page_header(self, parent: tk.Frame, title: str, subtitle: str = "",
-                     right: str = "") -> None:
-        head = tk.Frame(parent, bg=self.C_BG)
-        head.pack(fill="x", padx=20, pady=(16, 8))
-        left = tk.Frame(head, bg=self.C_BG)
-        left.pack(side="left")
-        tk.Label(left, text=title, font=("Microsoft YaHei", 14, "bold"),
-                 fg="#1f3a5f", bg=self.C_BG).pack(anchor="w")
-        if subtitle:
-            tk.Label(left, text=subtitle, font=("Microsoft YaHei", 8),
-                     fg="#8a8a8a", bg=self.C_BG).pack(anchor="w")
-        if right:
-            tk.Label(head, text=right, font=("Microsoft YaHei", 9),
-                     fg="#8a8a8a", bg=self.C_BG).pack(side="right", anchor="e")
-
-
+    # ---------------- 骨架 ----------------
     def _build_ui(self) -> None:
-        self._init_style()
-        self.root.configure(bg=self.C_BG)
-        self._current_tab = "run"
+        # 左侧导航
+        self.sidebar = tk.Frame(self.root, bg=T.SIDEBAR, width=230)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
 
-        # 顶部标题 + 当天日期
-        top = tk.Frame(self.root, bg=self.C_BG)
-        top.pack(fill="x", padx=20, pady=(16, 8))
-        left = tk.Frame(top, bg=self.C_BG)
-        left.pack(side="left")
-        tk.Label(left, text="ly-OA 收料单日报", font=("Microsoft YaHei", 16, "bold"),
-                 fg="#1f3a5f", bg=self.C_BG).pack(anchor="w")
-        tk.Label(left, text="照片识别 · 每日统计 · 一目了然", font=("Microsoft YaHei", 8),
-                 fg="#8a8a8a", bg=self.C_BG).pack(anchor="w")
+        # Logo
+        brand = tk.Frame(self.sidebar, bg=T.SIDEBAR)
+        brand.pack(fill="x", padx=16, pady=(22, 26))
+        logo = tk.Canvas(brand, width=34, height=34, bg=T.SIDEBAR, highlightthickness=0)
+        round_rect(logo, 0, 0, 33, 33, 12, T.PRIMARY, None)
+        draw_icon(logo, "check", "#FFFFFF", 17, 17, 22)
+        logo.pack(side="left")
+        bx = tk.Frame(brand, bg=T.SIDEBAR)
+        bx.pack(side="left", padx=(10, 0))
+        tk.Label(bx, text="ly-OA", font=(T.FONT, 15, "bold"), fg=T.TEXT, bg=T.SIDEBAR).pack(anchor="w")
+        tk.Label(bx, text="收料单日报工具", font=T.F_TINY, fg=T.MUTED, bg=T.SIDEBAR).pack(anchor="w")
+
+        tk.Label(self.sidebar, text="工作空间", font=(T.FONT, 8), fg=T.MUTED,
+                 bg=T.SIDEBAR).pack(anchor="w", padx=28, pady=(0, 8))
+
+        nav_wrap = tk.Frame(self.sidebar, bg=T.SIDEBAR)
+        nav_wrap.pack(fill="x", padx=11)
+        for key, icon, label in self.PAGES:
+            item = NavItem(nav_wrap, key, icon, label, lambda k=key: self.show_page(k))
+            item.pack(fill="x", pady=2)
+            self._nav_items[key] = item
+
+        # 侧边栏底部状态
+        foot = tk.Frame(self.sidebar, bg=T.SIDEBAR)
+        foot.pack(side="bottom", fill="x", padx=16, pady=16)
+        self.side_status = tk.Label(foot, text="● 就绪", font=(T.FONT, 9),
+                                    fg=T.SUCCESS, bg=T.SIDEBAR, anchor="w")
+        self.side_status.pack(fill="x")
+
+        # 右侧主区域
+        self.main = tk.Frame(self.root, bg=T.BG)
+        self.main.pack(side="right", fill="both", expand=True)
+
+        # 顶栏
+        self.topbar = tk.Frame(self.main, bg=T.CARD, height=76)
+        self.topbar.pack(fill="x")
+        self.topbar.pack_propagate(False)
+        self.tb_title = tk.Label(self.topbar, text="仪表盘", font=T.F_TITLE, fg=T.TEXT, bg=T.CARD)
+        self.tb_title.pack(side="left", padx=(32, 0))
+        tbr = tk.Frame(self.topbar, bg=T.CARD)
+        tbr.pack(side="right", padx=(0, 32))
         _today = date.today()
         _week = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"][_today.weekday()]
-        tk.Label(top, text=f"{_today.year}年{_today.month}月{_today.day}日 {_week}",
-                 font=("Microsoft YaHei", 9), fg="#8a8a8a", bg=self.C_BG).pack(side="right")
+        tk.Label(tbr, text=f"{_today.year}年{_today.month}月{_today.day}日 {_week}",
+                 font=T.F_SUB, fg=T.MUTED, bg=T.CARD).pack(side="left", padx=(0, 16))
+        # 顶栏只保留标题与日期;状态显示在左下角侧边栏.
+        self.status_lbl = None
+        self.tb_run_btn = None
+        self._run_exit_codes: dict[str, int] = {}
+        self._run_log_offset: dict[str, int] = {}
 
-        # 四张圆角大卡片选项卡(Canvas 自绘)
-        self._card_colors = {"run": "#e74c3c", "report": "#4a90d9",
-                             "task": "#5cb85c", "src": "#f0ad4e"}
-        self._card_labels = {"run": "执行任务", "report": "上次日报",
-                             "task": "定时任务", "src": "数据源车间"}
-        self._card_hints = {"run": "跑昨天 / 指定日期 / 汇总表",
-                            "report": "最近一次运行结果",
-                            "task": "点击设置每日自动运行",
-                            "src": "点击管理车间目录"}
-        self._card_keys = ["run", "report", "task", "src"]
-        self._card_state = {k: ["—", "#8a8a8a", self._card_hints[k]] for k in self._card_keys}
-        self.card_bar = tk.Canvas(self.root, height=100, bg=self.C_BG, highlightthickness=0)
-        self.card_bar.pack(fill="x", padx=16, pady=(0, 2))
-        self.card_bar.bind("<Configure>", lambda e: self._draw_cards())
-        self.card_bar.bind("<Button-1>", self._on_card_click)
-        self._card_geom: dict[str, tuple[float, float, float, float]] = {}
-        self._card_items: dict[str, dict] = {}
+        # 内容容器
+        self.content = tk.Frame(self.main, bg=T.BG)
+        self.content.pack(fill="both", expand=True)
 
-        # 内容面板区
-        self.panel_area = tk.Frame(self.root, bg=self.C_BG)
-        self.panel_area.pack(fill="both", expand=True, padx=20, pady=4)
+        # 构建各页面(全部先创建,切换时 raise)
+        self._build_dashboard()
+        self._build_photos()
+        self._build_logs()
+        self._build_settings()
 
-        # --- 面板: 执行任务 ---
-        self.panel_run = tk.Frame(self.panel_area, bg=self.C_BG)
-        run_card = self._card(self.panel_run)
-        run_card.pack(fill="x", pady=(0, 4))
-        qrow = tk.Frame(run_card, bg=self.C_CARD)
-        qrow.pack(fill="x", padx=14, pady=12)
-        tk.Label(qrow, text="日期:", bg=self.C_CARD).pack(side="left")
-        self.date_entry = ttk.Entry(qrow, width=14)
-        self.date_entry.pack(side="left", padx=(6, 10))
-        self.date_entry.insert(0, (date.today() - timedelta(days=1)).isoformat())
-        self.date_entry.bind("<KeyRelease>", lambda e: self._set_card_value(
-            "run", self.date_entry.get().strip() or "—"))
-        self.run_yesterday_btn = self._rbtn(qrow, "▶ 跑昨天", self._run_yesterday, "success", width=96)
-        self.run_yesterday_btn.pack(side="left", padx=(0, 6))
-        self.run_day_btn = self._rbtn(qrow, "▶ 跑指定日期", self._run_selected_day, "success", width=112)
-        self.run_day_btn.pack(side="left", padx=(0, 6))
-        self.summary_btn = self._rbtn(qrow, "生成汇总表", self._generate_summary, "primary", width=104)
-        self.summary_btn.pack(side="left")
-        tk.Label(qrow, text="格式 2026-08-11", font=("Microsoft YaHei", 8),
-                 fg="#8a8a8a", bg=self.C_CARD).pack(side="left", padx=(12, 0))
-
-        # --- 面板: 定时任务 ---
-        self.panel_task = tk.Frame(self.panel_area, bg=self.C_BG)
-        task_card = self._card(self.panel_task)
-        task_card.pack(fill="x", pady=(0, 4))
-        trow = tk.Frame(task_card, bg=self.C_CARD)
-        trow.pack(fill="x", padx=14, pady=12)
-        self.task_enabled = tk.BooleanVar(value=False)
-        ttk.Checkbutton(trow, text="启用定时任务", variable=self.task_enabled).pack(side="left")
-        tk.Label(trow, text="执行时间", bg=self.C_CARD, fg="#8a8a8a",
-                 font=("Microsoft YaHei", 9)).pack(side="left", padx=(16, 6))
-        self.task_hour = ttk.Combobox(trow, values=[f"{h:02d}" for h in range(24)],
-                                      width=4, state="readonly", font=("Microsoft YaHei", 10, "bold"))
-        self.task_hour.pack(side="left")
-        tk.Label(trow, text=":", bg=self.C_CARD, fg="#33475b",
-                 font=("Microsoft YaHei", 10, "bold")).pack(side="left")
-        self.task_minute = ttk.Combobox(trow, values=[f"{m:02d}" for m in range(0, 60, 5)],
-                                        width=4, state="readonly", font=("Microsoft YaHei", 10, "bold"))
-        self.task_minute.pack(side="left")
-        self._rbtn(trow, "应用", self._apply_task, "primary", width=72).pack(side="left", padx=(12, 0))
-        self.task_status_lbl = tk.Label(trow, text="未启用", bg="#d5dbe3", fg="#33475b",
-                                        font=("Microsoft YaHei", 9, "bold"), padx=12, pady=3)
-        self.task_status_lbl.pack(side="right")
-        tk.Label(task_card, text="程序将在设定时间以 “ly-oa.exe --auto” 自动运行，完成后发送 Windows 通知。",
-                 font=("Microsoft YaHei", 8), bg=self.C_CARD, fg="#8a8a8a",
-                 justify="left").pack(anchor="w", padx=14, pady=(0, 12))
-
-        # --- 面板: 数据源车间 ---
-        self.panel_src = tk.Frame(self.panel_area, bg=self.C_BG)
-        src_card = self._card(self.panel_src)
-        src_card.pack(fill="both", expand=True, pady=(0, 4))
-        tk.Label(src_card, text="数据源车间设置", font=("Microsoft YaHei", 10, "bold"),
-                 bg=self.C_CARD, fg="#33475b").pack(anchor="w", padx=14, pady=(12, 2))
-        list_row = tk.Frame(src_card, bg=self.C_CARD)
-        list_row.pack(fill="both", expand=True, padx=14, pady=(0, 4))
-        self.input_list = tk.Listbox(list_row, height=6, font=("Microsoft YaHei", 9),
-                                     relief="solid", borderwidth=1, highlightthickness=0,
-                                     selectbackground=self.C_PRIMARY, selectforeground="white")
-        self.input_list.pack(side="left", fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(list_row, orient="vertical", command=self.input_list.yview)
-        scrollbar.pack(side="right", fill="y")
-        self.input_list.config(yscrollcommand=scrollbar.set)
-        sbtns = tk.Frame(src_card, bg=self.C_CARD)
-        sbtns.pack(fill="x", padx=14, pady=(0, 12))
-        self._rbtn(sbtns, "＋ 添加", self._add_input_root, "ghost", width=84).pack(side="left", padx=(0, 6))
-        self._rbtn(sbtns, "－ 删除", self._remove_input_root, "ghost", width=84).pack(side="left", padx=(0, 10))
-        self.save_btn = self._rbtn(sbtns, "保存配置", self._save_config, "primary", width=92)
-        self.save_btn.pack(side="left")
-        tk.Label(sbtns, text="每个根目录下按“2026年8月11日”这类子目录分天存放照片。",
-                 font=("Microsoft YaHei", 8), bg=self.C_CARD, fg="#8a8a8a").pack(side="left", padx=(14, 0))
-
-        # 内部日志缓冲(界面不显示)
-        self.log_text = ScrolledText(self.root)
-
-        # 底部工具按钮
-        bottom = tk.Frame(self.root, bg=self.C_BG)
-        bottom.pack(fill="x", side="bottom", padx=20, pady=(4, 10))
-        self._rbtn(bottom, "打开日志目录", self._open_log_dir, "ghost", width=108).pack(side="left", padx=(0, 6))
-        self._rbtn(bottom, "打开车间目录", self._open_output_dir, "ghost", width=108).pack(side="left")
-        self._rbtn(bottom, "使用说明", self._open_help, "ghost", width=88).pack(side="right", padx=(6, 0))
-        self._rbtn(bottom, "命令行帮助", self._show_cli_help, "ghost", width=108).pack(side="right")
-
-        # 状态栏
-        self.status_var = tk.StringVar(value="就绪")
-        self.status_bar = tk.Label(self.root, textvariable=self.status_var, anchor="w",
-                                   font=("Microsoft YaHei", 9), padx=12, pady=5,
-                                   bg="#eef2f7", fg="#33475b")
-        self.status_bar.pack(fill="x", side="bottom")
-
-        # 定时任务默认时间
-        hour, minute = DEFAULT_TASK_TIME.split(":")
-        self.task_hour.set(hour)
-        self.task_minute.set(minute)
-        threading.Thread(target=self._prefetch_task_status, daemon=True).start()
-
-        self._run_btns = [
-            self.run_yesterday_btn, self.run_day_btn, self.summary_btn, self.save_btn,
-        ]
-        self._select_card("run")
-
-    # ---------------- 圆角大卡片绘制 ----------------
-
-    def _round_rect(self, c, x1, y1, x2, y2, r=18, **kw):
-        pts = (x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-               x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-               x1, y2, x1, y2 - r, x1, y1 + r, x1, y1)
-        return c.create_polygon(pts, smooth=True, **kw)
-
-    def _draw_cards(self) -> None:
-        c = self.card_bar
-        c.delete("all")
-        w = c.winfo_width()
-        if w < 60:
-            return
-        keys = self._card_keys
-        pad, gap, h = 8, 12, 88
-        tw = (w - pad * 2 - gap * (len(keys) - 1)) // len(keys)
-        y1, y2 = 6, 6 + h
-        self._card_geom = {}
-        self._card_items = {}
-        for i, k in enumerate(keys):
-            x1 = pad + i * (tw + gap)
-            x2 = x1 + tw
-            self._card_geom[k] = (x1, y1, x2, y2)
-            sel = (k == self._current_tab)
-            color = self._card_colors[k]
-            self._round_rect(c, x1, y1, x2, y2, r=18,
-                             fill="#ffffff",
-                             outline=color if sel else "#c9d2dc",
-                             width=2 if sel else 1)
-            cx = (x1 + x2) // 2
-            val_text, val_fg, hint_text = self._card_state[k]
-            val = c.create_text(cx, y1 + 24, text=val_text,
-                                font=("Microsoft YaHei", 15, "bold"), fill=val_fg)
-            c.create_text(cx, y1 + 46, text=f"● {self._card_labels[k]}",
-                          font=("Microsoft YaHei", 8, "bold"), fill=color)
-            hin = c.create_text(cx, y1 + 66, text=hint_text,
-                                font=("Microsoft YaHei", 7), fill="#8a8a8a", width=tw - 20)
-            self._card_items[k] = {"value": val, "hint": hin}
-
-    def _on_card_click(self, e) -> None:
-        for k, (x1, y1, x2, y2) in self._card_geom.items():
-            if x1 <= e.x <= x2 and y1 <= e.y <= y2:
-                if k in ("run", "task", "src"):
-                    self._select_card(k)
-                return
-
-    def _set_card_value(self, key: str, text: str, color: str = "#8a8a8a") -> None:
-        self._card_state[key][0] = text
-        self._card_state[key][1] = color
-        items = self._card_items.get(key)
-        if items:
-            self.card_bar.itemconfig(items["value"], text=text, fill=color)
-
-    def _set_card_hint(self, key: str, text: str) -> None:
-        self._card_state[key][2] = text
-        items = self._card_items.get(key)
-        if items:
-            self.card_bar.itemconfig(items["hint"], text=text)
-
-    def _select_card(self, key: str) -> None:
-        """圆角大卡片选项卡:重绘高亮 + 切换下方面板."""
-        self._current_tab = key
-        self._draw_cards()
-        panel_map = {"task": self.panel_task, "src": self.panel_src, "run": self.panel_run}
-        target = panel_map.get(key, self.panel_run)
-        for p in (self.panel_task, self.panel_src, self.panel_run):
-            if p is target:
-                p.pack(fill="both", expand=True)
+    def show_page(self, key: str) -> None:
+        self._current_page = key
+        for k, item in self._nav_items.items():
+            item.set_active(k == key)
+        titles = {k: label for k, _, label in self.PAGES}
+        self.tb_title.config(text=titles.get(key, "仪表盘"))
+        for k, f in self._pages.items():
+            if k == key:
+                f.tkraise()
             else:
-                p.pack_forget()
-        if key == "run":
-            self._refresh_dashboard()
+                f.place_forget()
+        self._pages[key].place(x=0, y=0, relwidth=1, relheight=1)
+        # 页面进入时刷新数据
+        refresh = {
+            "dashboard": self._refresh_dashboard,
+            "photos": self._refresh_photos,
+            "logs": self._refresh_logs,
+            "settings": self._refresh_settings,
+        }.get(key)
+        if refresh:
+            refresh()
 
-    def _last_run_summary(self) -> str | None:
-        """从最新日志里取最后一条 [RUN] 汇总行."""
-        log_dir = base_dir() / "logs"
+    def _set_status(self, text: str, kind: str = "idle") -> None:
+        bg, fg = STATUS_COLORS.get(kind, STATUS_COLORS["idle"])
+        if getattr(self, "status_lbl", None) is not None:
+            self.status_lbl.config(text=f"● {text}", fg=fg, bg=bg)
+        self.side_status.config(text=f"● {text}", fg=fg)
+
+    # ---------------- 通用数据读取 ----------------
+    def _input_roots(self) -> list[Path]:
+        try:
+            raw = self.cp["paths"].get("input_roots", "")
+        except (KeyError, configparser.Error):
+            return []
+        out = []
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            p = Path(part)
+            out.append(p if p.is_absolute() else base_dir() / p)
+        return out
+
+    def _photo_dirs(self) -> list[Path]:
+        """照片整理页自选文件夹(与数据源 input_roots 完全独立)."""
+        try:
+            raw = self.cp["paths"].get("photo_dirs", "")
+        except (KeyError, configparser.Error):
+            return []
+        out = []
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            p = Path(part)
+            out.append(p if p.is_absolute() else base_dir() / p)
+        return out
+
+    def _save_photo_dirs(self, dirs: list[Path]) -> None:
+        try:
+            if "paths" not in self.cp:
+                self.cp["paths"] = {}
+            self.cp["paths"]["photo_dirs"] = ", ".join(str(d) for d in dirs)
+            self.cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.cfg_path.open("w", encoding="utf-8") as f:
+                self.cp.write(f)
+        except Exception:
+            pass
+
+    def _log_files(self) -> list[Path]:
+        raw = self.cp["paths"].get("log_dir", "./logs")
+        p = Path(raw)
+        log_dir = p if p.is_absolute() else base_dir() / p
         if not log_dir.exists():
-            return None
-        for f in reversed(sorted(log_dir.glob("ly-oa_*.log"))):
+            return []
+        return sorted(log_dir.glob("ly-oa_*.log"), reverse=True)
+
+    def _all_runs(self) -> list[dict]:
+        """从所有日志解析 [RUN] 行 → 运行记录列表(新到旧,同日同模式取最新一次)."""
+        latest: dict[tuple[str, str], dict] = {}
+        for f in self._log_files():
             try:
                 lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 continue
             for line in reversed(lines):
-                if "[RUN]" in line:
-                    return line
-        return None
+                if "[RUN]" not in line:
+                    continue
+                rec = {"_file": f.name}
+                for key in ("mode", "date", "images", "ok", "fail", "yellow", "status"):
+                    m = re.search(rf"\b{key}=(\S+)", line)
+                    rec[key] = m.group(1) if m else ""
+                ts = re.search(r"\[([\d\- :]+)\]", line)
+                rec["time"] = ts.group(1) if ts else ""
+                latest.setdefault((rec["date"], rec["mode"]), rec)
+        return sorted(latest.values(),
+                      key=lambda r: (r.get("date", ""), r.get("time", "")),
+                      reverse=True)
 
-    def _tail_log(self, n: int) -> str:
-        """最近日志文件尾部 n 行."""
-        log_dir = base_dir() / "logs"
-        if not log_dir.exists():
-            return "(暂无日志)"
-        buf: list[str] = []
-        for f in reversed(sorted(log_dir.glob("ly-oa_*.log"))):
-            if len(buf) >= n:
-                break
-            try:
-                fl = f.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                continue
-            buf = (fl + buf)[-n:]
-        return "\n".join(buf) if buf else "(暂无日志)"
+    # ==============================================================
+    # 页面 1:仪表盘
+    # ==============================================================
+    def _build_dashboard(self) -> None:
+        p = tk.Frame(self.content, bg=T.BG)
+        self._pages["dashboard"] = p
+        wrap = tk.Frame(p, bg=T.BG)
+        wrap.pack(fill="both", expand=True, padx=32, pady=24)
 
+        page_header(wrap, "", "识别任务概览 · 数据来自本地运行日志")
 
+        # KPI 行
+        kpi_row = tk.Frame(wrap, bg=T.BG)
+        kpi_row.pack(fill="x", pady=(8, 18))
+        self.kpi_wait = kpi_card(kpi_row, "待识别照片", "—", "个", "检查未生成 Excel 的文件夹",
+                                 "kpi_wait", T.PRIMARY_LT, T.PRIMARY)
+        self.kpi_ok = kpi_card(kpi_row, "上次成功识别", "—", "份", "—",
+                               "check_circle", T.SUCCESS_LT, T.SUCCESS)
+        self.kpi_task = kpi_card(kpi_row, "定时任务", "—", "", "—",
+                                 "clock", T.WARN_LT, T.WARN, T.WARN)
+        self.kpi_ws = kpi_card(kpi_row, "数据源车间", "—", "个", "—",
+                               "folder", T.DANGER_LT, T.DANGER)
 
+        # 中部:柱状图 + 快捷操作
+        mid = tk.Frame(wrap, bg=T.BG)
+        mid.pack(fill="both", expand=True, pady=(0, 18))
+
+        chart_card = card(mid)
+        chart_card.pack(side="left", fill="both", expand=True, padx=(0, 12))
+        ch = tk.Frame(chart_card, bg=T.CARD)
+        ch.pack(fill="x", padx=18, pady=(16, 0))
+        tk.Label(ch, text="近 7 日识别量", font=(T.FONT, 12, "bold"), fg=T.TEXT, bg=T.CARD).pack(side="left")
+        lg = tk.Frame(ch, bg=T.CARD)
+        lg.pack(side="right")
+        tk.Label(lg, text="■", fg=T.PRIMARY, bg=T.CARD, font=(T.FONT, 10)).pack(side="left")
+        tk.Label(lg, text="成功", font=T.F_TINY, fg=T.MUTED, bg=T.CARD).pack(side="left", padx=(2, 8))
+        tk.Label(lg, text="■", fg="#D2E3FC", bg=T.CARD, font=(T.FONT, 10)).pack(side="left")
+        tk.Label(lg, text="标黄", font=T.F_TINY, fg=T.MUTED, bg=T.CARD).pack(side="left", padx=(2, 0))
+        self.chart_canvas = tk.Canvas(chart_card, bg=T.CARD, highlightthickness=0)
+        self.chart_canvas.pack(fill="both", expand=True, padx=18, pady=12)
+        self.chart_canvas.bind("<Configure>", lambda e: self._draw_chart())
+
+        quick_card = card(mid)
+        quick_card.pack(side="right", fill="y", padx=(0, 0), ipady=0)
+        quick_card.configure(width=330)
+        tk.Label(quick_card, text="快捷操作", font=(T.FONT, 12, "bold"),
+                 fg=T.TEXT, bg=T.CARD).pack(anchor="w", padx=18, pady=(16, 10))
+        self.dash_btns = []
+        for icon, icbg, icfg, name, desc, cmd in [
+            ("play", T.SUCCESS_LT, T.SUCCESS, "跑昨天", "识别昨天的收料单", self._run_yesterday),
+            ("bolt", T.PRIMARY_LT, T.PRIMARY, "跑指定日期", "输入日期,扫描全部车间", self._run_selected_day),
+            ("download", T.WARN_LT, T.WARN, "生成汇总表", "按时间段统计车数与净重", self._generate_summary),
+        ]:
+            self._quick_action(quick_card, icon, icbg, icfg, name, desc, cmd)
+
+        # 底部"最近日报记录"卡片已按需求移除;运行日志请从左侧导航进入.
+
+    def _quick_action(self, parent, icon, icbg, icfg, name, desc, cmd):
+        row = round_panel(parent, T.CHIP, None, 14)
+        row.pack(fill="x", padx=14, pady=4, ipady=6)
+        ic = icon_chip(row, icon, icbg, icfg, 34, 18, side="left", padx=(10, 8))
+        tx = tk.Frame(row, bg=T.CHIP)
+        tx.pack(side="left", fill="x", expand=True)
+        tk.Label(tx, text=name, font=(T.FONT, 10, "bold"), fg=T.TEXT, bg=T.CHIP).pack(anchor="w")
+        tk.Label(tx, text=desc, font=T.F_TINY, fg=T.MUTED, bg=T.CHIP).pack(anchor="w")
+        arrow = tk.Canvas(row, width=18, height=18, bg=T.CHIP, highlightthickness=0)
+        arrow.pack(side="right", padx=(0, 10))
+        draw_icon(arrow, "chevron", T.MUTED, 9, 9, 16)
+        row.bind("<Button-1>", lambda e: cmd())
+        for child in [ic, tx, arrow]:
+            child.bind("<Button-1>", lambda e: cmd())
+
+    def _goto_logs(self):
+        self.show_page("logs")
+
+    def _draw_chart(self) -> None:
+        c = self.chart_canvas
+        c.delete("all")
+        w = c.winfo_width()
+        h = c.winfo_height()
+        if w < 40 or h < 40:
+            return
+        runs = self._all_runs()
+        # 近 7 天日期与统计
+        days = []
+        today = date.today()
+        for i in range(6, -1, -1):
+            d = today - timedelta(days=i)
+            days.append(d)
+        ok_by = {d.isoformat(): 0 for d in days}
+        yellow_by = {d.isoformat(): 0 for d in days}
+        for r in runs:
+            ds = r.get("date", "")
+            if ds in ok_by:
+                try:
+                    ok_by[ds] += int(r.get("ok", 0) or 0)
+                    yellow_by[ds] += int(r.get("yellow", 0) or 0)
+                except ValueError:
+                    pass
+        vals = [ok_by[d.isoformat()] for d in days]
+        yellows = [yellow_by[d.isoformat()] for d in days]
+        mx = max(vals + yellows + [1])
+        base_y = h - 24
+        top_y = 12
+        plot_h = base_y - top_y
+        n = len(days)
+        group_w = (w - 40) / n
+        bar_w = min(22, group_w * 0.32)
+        for i, d in enumerate(days):
+            cx = 20 + group_w * i + group_w / 2
+            oh = (vals[i] / mx) * plot_h if vals[i] else 0
+            yh = (yellows[i] / mx) * plot_h if yellows[i] else 0
+            if oh > 0:
+                c.create_rectangle(cx - bar_w - 2, base_y - oh, cx - 2, base_y,
+                                   fill=T.PRIMARY, outline="")
+            if yh > 0:
+                c.create_rectangle(cx + 2, base_y - yh, cx + bar_w + 2, base_y,
+                                   fill="#D2E3FC", outline="")
+            c.create_text(cx, h - 10, text=f"{d.month}/{d.day}",
+                          font=T.F_TINY, fill=T.MUTED)
+        c.create_line(20, base_y, w - 20, base_y, fill=T.BORDER)
 
     def _refresh_dashboard(self) -> None:
-        """刷新四张圆角卡片的值."""
-        # 上次日报
-        line = self._last_run_summary()
-        if line:
-            m_ok = re.search(r"ok=(\S+)", line)
-            m_fail = re.search(r"fail=(\S+)", line)
-            m_y = re.search(r"yellow=(\S+)", line)
-            m_date = re.search(r"date=(\S+)", line)
-            ok = m_ok.group(1) if m_ok else "?"
-            fail = m_fail.group(1) if m_fail else "?"
-            y = m_y.group(1) if m_y else "?"
-            self._set_card_value("report", f"成{ok} · 败{fail} · 黄{y}",
-                                 self.C_SUCCESS if fail == "0" else self.C_WARN)
-            d = m_date.group(1) if m_date else ""
-            self._set_card_hint("report", f"最近: {d}")
+        runs = self._all_runs()
+        roots = self._input_roots()
+
+        # 待生成日报:不扫描全部照片,只检查哪些日期文件夹尚未生成 Excel 日报
+        pending_dirs = 0
+        for root in roots:
+            if not root.exists():
+                continue
+            for sub in root.iterdir():
+                if not sub.is_dir():
+                    continue
+                has_xlsx = any(
+                    not f.name.startswith("~$") and f.suffix.lower() == ".xlsx"
+                    for f in sub.iterdir()
+                )
+                if not has_xlsx:
+                    pending_dirs += 1
+        self._set_kpi(self.kpi_wait, str(pending_dirs))
+        self._set_kpi_trend(self.kpi_wait, "未生成 Excel 日报的文件夹")
+
+        # 上次运行
+        if runs:
+            last = runs[0]
+            ok = last.get("ok", "?")
+            fail = last.get("fail", "?")
+            yellow = last.get("yellow", "?")
+            self._set_kpi(self.kpi_ok, str(ok))
+            self._set_kpi_trend(self.kpi_ok, f"失败 {fail} · 标黄 {yellow} · {last.get('date','')}")
         else:
-            self._set_card_value("report", "—")
-            self._set_card_hint("report", "暂无运行记录")
+            self._set_kpi(self.kpi_ok, "—")
+            self._set_kpi_trend(self.kpi_ok, "暂无运行记录")
 
         # 定时任务
         try:
             exists = self._task_exists()
         except Exception:
             exists = False
-        self._set_card_value("task", "已启用" if exists else "未启用",
-                             self.C_SUCCESS if exists else "#8a8a8a")
+        self._set_kpi(self.kpi_task, "已启用" if exists else "未启用", is_text=True)
+        self._set_kpi_trend(self.kpi_task, "每日自动运行" if exists else "尚未设置")
 
         # 数据源
+        self._set_kpi(self.kpi_ws, str(len(roots)))
+        self._set_kpi_trend(self.kpi_ws, " · ".join(r.name for r in roots[:2]) or "未配置")
+
+        # 最近日报表格已移除,仅刷新图表
+        self._draw_chart()
+
+    def _set_kpi(self, card_widget, value, is_text=False):
+        val_lbl = getattr(card_widget, "_kpi_val", None)
+        if val_lbl is None:
+            return
+        val_lbl.config(text=value,
+                       font=T.F_KPI if not is_text else (T.FONT, 15, "bold"))
+
+    def _set_kpi_trend(self, card_widget, text):
+        trend_lbl = getattr(card_widget, "_kpi_trend", None)
+        if trend_lbl is not None:
+            trend_lbl.config(text=text)
+
+    # ==============================================================
+    # 页面 2:照片整理
+    # ==============================================================
+    def _build_photos(self) -> None:
+        p = tk.Frame(self.content, bg=T.BG)
+        self._pages["photos"] = p
+        wrap = tk.Frame(p, bg=T.BG)
+        wrap.pack(fill="both", expand=True, padx=32, pady=24)
+        page_header(wrap, "", "OCR 识别照片画面内日期,自动修正文件名并归入对应日期文件夹")
+
+        # 顶部工具条:只保留选择文件夹与按日期整理
+        bar = tk.Frame(wrap, bg=T.BG)
+        bar.pack(fill="x", pady=(8, 12))
+        self._rbtn(bar, "＋ 选择文件夹", self._choose_photo_dir, "ghost", width=124, height=32).pack(side="left", padx=(0, 8))
+        self.photo_organize_btn = self._rbtn(bar, "按日期整理", self._photo_organize_by_date,
+                                             "primary", width=118, height=32)
+        self.photo_organize_btn.pack(side="left", padx=(0, 6))
+        self.photo_info = tk.Label(bar, text="", font=T.F_LABEL, fg=T.MUTED, bg=T.BG)
+        self.photo_info.pack(side="right")
+
+        # 主体:左侧目录树 + 右侧缩略图
+        body = tk.Frame(wrap, bg=T.BG)
+        body.pack(fill="both", expand=True)
+
+        tree_card = card(body)
+        tree_card.pack(side="left", fill="y", padx=(0, 12))
+        tree_card.configure(width=260)
+        th = tk.Frame(tree_card, bg=T.CARD)
+        th.pack(fill="x", padx=14, pady=(14, 8))
+        tk.Label(th, text="我的文件夹", font=(T.FONT, 11, "bold"),
+                 fg=T.TEXT, bg=T.CARD).pack(side="left")
+        self._rbtn(th, "移除", self._remove_photo_dir, "ghost", width=52, height=24).pack(side="right")
+        tree_wrap = tk.Frame(tree_card, bg=T.CARD)
+        tree_wrap.pack(fill="both", expand=True, padx=10, pady=(0, 14))
+        self.dir_tree = ttk.Treeview(tree_wrap, show="tree", height=18)
+        self.dir_tree.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.dir_tree.yview)
+        sb.pack(side="right", fill="y")
+        self.dir_tree.config(yscrollcommand=sb.set)
+        self.dir_tree.bind("<<TreeviewSelect>>", self._on_dir_selected)
+
+        grid_card = card(body)
+        grid_card.pack(side="right", fill="both", expand=True)
+        self.photo_canvas = tk.Canvas(grid_card, bg=T.CARD, highlightthickness=0)
+        self.photo_canvas.pack(fill="both", expand=True, padx=8, pady=8)
+        self.photo_canvas.bind("<Configure>", lambda e: self._render_thumbs())
+        self._photo_files: list[Path] = []
+        self._thumb_refs = []  # 防止 PhotoImage 被回收
+        self._current_dir: Path | None = None
+
+    def _choose_photo_dir(self) -> None:
+        """由用户自行选择要整理的照片文件夹,不读取数据源目录."""
+        chosen = filedialog.askdirectory(title="选择要整理的照片文件夹")
+        if not chosen:
+            return
+        p = Path(chosen)
+        dirs = self._photo_dirs()
+        if any(d == p for d in dirs):
+            app_msg(self.root, "提示", "该文件夹已在列表中", kind="info")
+            self._select_photo_dir(p)
+            return
+        dirs.append(p)
+        self._save_photo_dirs(dirs)
+        self._refresh_photos()
+        self._select_photo_dir(p)
+        self._set_status(f"已添加文件夹: {p.name}", "ok")
+
+    def _remove_photo_dir(self) -> None:
+        """移除当前选中的自选文件夹(不删除磁盘文件)."""
+        sel = self.dir_tree.selection()
+        if not sel:
+            app_msg(self.root, "提示", "请先点击左侧要移除的文件夹")
+            return
+        item = sel[0]
+        vals = self.dir_tree.item(item, "values")
+        if len(vals) < 2:
+            return
+        if vals[1] == "root":
+            root_path = Path(vals[0])
+        else:
+            parent = self.dir_tree.parent(item)
+            if not parent:
+                return
+            root_path = Path(self.dir_tree.item(parent, "values")[0])
+        dirs = [d for d in self._photo_dirs() if d != root_path]
+        self._save_photo_dirs(dirs)
+        self._current_dir = None
+        self._refresh_photos()
+
+    def _select_photo_dir(self, target: Path) -> None:
+        for item in self.dir_tree.get_children():
+            vals = self.dir_tree.item(item, "values")
+            if len(vals) >= 2 and Path(vals[0]) == target:
+                self.dir_tree.selection_set(item)
+                self._on_dir_selected()
+                return
+            for sub in self.dir_tree.get_children(item):
+                sv = self.dir_tree.item(sub, "values")
+                if len(sv) >= 2 and Path(sv[0]) == target:
+                    self.dir_tree.selection_set(sub)
+                    self._on_dir_selected()
+                    return
+
+    def _refresh_photos(self) -> None:
+        # 重建目录树:自选文件夹 -> 子文件夹(仅浏览用户选择的目录)
+        for item in self.dir_tree.get_children():
+            self.dir_tree.delete(item)
+        roots = self._photo_dirs()
+        for root in roots:
+            rid = self.dir_tree.insert("", "end", text=f"▸ {root.name}",
+                                       values=(str(root), "root"), open=True)
+            if not root.exists():
+                continue
+            try:
+                for sub in sorted(root.iterdir()):
+                    if not sub.is_dir() or sub.name.startswith("_"):
+                        continue
+                    self.dir_tree.insert(rid, "end", text=f"  {sub.name}",
+                                         values=(str(sub), "day"))
+            except OSError:
+                pass
+        if roots:
+            first = self.dir_tree.get_children()[0]
+            days = self.dir_tree.get_children(first)
+            if days:
+                self.dir_tree.selection_set(days[0])
+                self._on_dir_selected()
+            else:
+                self.dir_tree.selection_set(first)
+                self._on_dir_selected()
+        else:
+            self._current_dir = None
+            self._photo_files = []
+            self.photo_info.config(text="请点击「＋ 选择文件夹」添加要整理的照片目录")
+            self._render_thumbs()
+
+    def _on_dir_selected(self, event=None) -> None:
+        sel = self.dir_tree.selection()
+        if not sel:
+            return
+        item = sel[0]
+        vals = self.dir_tree.item(item, "values")
+        if len(vals) < 2:
+            return
+        path = Path(vals[0])
+        kind = vals[1]
+        if kind == "root":
+            # 点击自选根文件夹:汇总根目录及其直接子文件夹中的照片
+            self._current_dir = path
+            files = []
+            if path.exists():
+                try:
+                    files.extend(f for f in path.iterdir()
+                                 if f.is_file() and f.suffix.lower() in IMG_SUFFIXES)
+                    for sub in path.iterdir():
+                        if sub.is_dir():
+                            files.extend(f for f in sub.iterdir()
+                                         if f.is_file() and f.suffix.lower() in IMG_SUFFIXES)
+                except OSError:
+                    pass
+            self._load_photos(sorted(files))
+        else:
+            self._current_dir = path
+            files = ([f for f in path.iterdir()
+                      if f.is_file() and f.suffix.lower() in IMG_SUFFIXES]
+                     if path.exists() else [])
+            self._load_photos(sorted(files))
+
+    def _load_photos(self, files: list[Path]) -> None:
+        self._photo_files = list(files)
+        self._render_thumbs()
+
+    def _render_thumbs(self) -> None:
+        c = self.photo_canvas
+        c.delete("all")
+        self._thumb_refs.clear()
+        files = getattr(self, "_photo_files", [])
+        self.photo_info.config(text=f"共 {len(files)} 张照片")
+        if not files:
+            msg = ("尚未选择文件夹\n\n点击「＋ 选择文件夹」添加要整理的照片目录\n"
+                   "照片整理只访问你自己选择的文件夹" if not self._photo_dirs()
+                   else "该目录暂无照片")
+            c.create_text(max(120, c.winfo_width() // 2), max(100, c.winfo_height() // 2),
+                          text=msg, font=T.F_BODY, fill=T.MUTED, justify="center")
+            return
+        cw = c.winfo_width()
+        cell_w, cell_h = 150, 140
+        cols = max(1, (cw - 16) // cell_w)
+        for i, f in enumerate(files):
+            row, col = divmod(i, cols)
+            x = 8 + col * cell_w
+            y = 8 + row * cell_h
+            # 卡片底
+            c.create_rectangle(x, y, x + cell_w - 8, y + cell_h - 8,
+                               fill=T.CHIP, outline=T.BORDER, width=1)
+            # 缩略图
+            thumb = None
+            if _HAS_PIL:
+                try:
+                    img = Image.open(f)
+                    img.thumbnail((cell_w - 24, cell_h - 48))
+                    thumb = ImageTk.PhotoImage(img)
+                    self._thumb_refs.append(thumb)
+                    c.create_image(x + (cell_w - 8) // 2, y + 52, image=thumb)
+                except Exception:
+                    thumb = None
+            if thumb is None:
+                c.create_rectangle(x + 20, y + 16, x + cell_w - 28, y + 88,
+                                   fill="#EEF0F2", outline="")
+                c.create_text(x + (cell_w - 8) // 2, y + 52, text="无预览",
+                              font=T.F_TINY, fill=T.MUTED)
+            name = f.name
+            if len(name) > 16:
+                name = name[:14] + "…"
+            c.create_text(x + (cell_w - 8) // 2, y + cell_h - 28, text=name,
+                          font=T.F_TINY, fill=T.TEXT)
+
+    # ------------------------------------------------------------------
+    # 照片按日期归档:OCR 识别照片画面内的业务日期 -> 建日期文件夹 -> 移入对应照片
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _organize_profiles() -> list:
+        """加载车间版式,用于从收料单画面定位检毛/检皮时间等日期字段."""
+        from .workshop import DEFAULT_PROFILE, WorkshopProfile
+        out = []
+        wdir = base_dir() / "workshops"
+        if wdir.exists():
+            for f in sorted(wdir.glob("*.json")):
+                if f.stem.startswith("示例"):
+                    continue
+                try:
+                    out.append(WorkshopProfile(json.loads(f.read_text(encoding="utf-8"))))
+                except Exception:
+                    pass
+        out.append(WorkshopProfile(DEFAULT_PROFILE))
+        return out
+
+    _photo_date_cache: dict[tuple, date | None] = {}
+    _photo_cache_lock = threading.Lock()
+
+    @classmethod
+    def _photo_date_from_content(cls, path: Path) -> date | None:
+        """按照片画面内容识别单据日期(检毛/检皮时间或编号中的时间戳).
+
+        完全不采信文件名日期与 EXIF,避免照片传输/保存日期与单据日期不一致造成错放。
+        结果按 路径+修改时间+大小 缓存,避免重复点整理时反复跑 OCR。
+        """
+        if not _HAS_PIL:
+            return None
         try:
-            roots = [p for p in self.cp["paths"].get("input_roots", "").split(",") if p.strip()]
+            st = path.stat()
+            key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+        with cls._photo_cache_lock:
+            if key in cls._photo_date_cache:
+                return cls._photo_date_cache[key]
+        result = None
+        try:
+            from types import SimpleNamespace
+            from .image_io import imread
+            from .main import _good_enough, _score_result, _try_orientation
+            from .preprocess import preprocess_image
+
+            img = imread(path)
+            if img is None:
+                return None
+            base = preprocess_image(img)
+            try:
+                cfg = Config.load()
+            except Exception:
+                cfg = SimpleNamespace(confidence_threshold=0.85, default_driver_name="")
+            tpath = base_dir() / "template.json"
+            try:
+                template = json.loads(tpath.read_text(encoding="utf-8"))
+            except Exception:
+                template = {}
+            profiles = cls._organize_profiles()
+            best: tuple[float, date] | None = None
+            for angle in (0, 90, 180, 270):
+                for profile in profiles:
+                    pr = _try_orientation(base, angle, cfg, template, profile, None)
+                    dt = pr.record.装车日期
+                    ok_date = bool(dt and 2000 <= dt.year <= 2100)
+                    if ok_date:
+                        score = _score_result(pr)
+                        if best is None or score > best[0]:
+                            best = (score, dt.date())
+                    if ok_date and _good_enough(pr):
+                        result = dt.date()
+                        break
+                if result is not None or best is not None:
+                    result = result or best[1]
+                    break
         except Exception:
-            roots = []
-        self._set_card_value("src", f"{len(roots)} 个")
+            result = None
+        with cls._photo_cache_lock:
+            cls._photo_date_cache[key] = result
+        return result
 
-        # 执行任务(当前选择的日期)
-        self._set_card_value("run", self.date_entry.get().strip() or "—")
+    @classmethod
+    def _photo_date(cls, path: Path) -> tuple[date | None, str]:
+        """只按照片画面内容识别日期;识别不出时返回 None,不用文件名猜测。"""
+        d = cls._photo_date_from_content(path)
+        return (d, "图像日期") if d else (None, "")
 
-
-    def _refresh_inputs(self) -> None:
-        self.input_list.delete(0, "end")
-        roots = [p.strip() for p in self.cp["paths"].get("input_roots", "").split(",") if p.strip()]
+    def _organize_root(self) -> Path | None:
+        """取当前选中的自选根文件夹(选中子目录时自动回到所属根目录)."""
+        sel = self.dir_tree.selection()
+        if not sel:
+            return None
+        vals = self.dir_tree.item(sel[0], "values")
+        if len(vals) < 2:
+            return None
+        p = Path(vals[0])
+        roots = self._photo_dirs()
+        if vals[1] == "root":
+            return p
         for r in roots:
-            self.input_list.insert("end", r)
+            if p == r or r in p.parents:
+                return r
+        return p.parent if p.parent in roots else None
+
+    def _photo_organize_by_date(self) -> None:
+        """按照片画面日期归档:后台线程执行,不阻塞界面;默认只处理当前目录散放照片."""
+        if getattr(self, "_photo_busy", False):
+            self._photo_cancel.set()
+            self._set_status("正在取消照片整理...", "info")
+            self.photo_organize_btn.set_text("取消中...")
+            return
+        root = self._organize_root()
+        if not root or not root.exists():
+            app_msg(self.root, "提示", "请先点击「＋ 选择文件夹」选择要整理的根目录")
+            return
+        sel = self.dir_tree.selection()
+        vals = self.dir_tree.item(sel[0], "values") if sel else []
+        target = Path(vals[0]) if len(vals) >= 2 else root
+        try:
+            # 选日期文件夹 -> 处理该文件夹全部照片
+            # 选根目录 -> 散放照片 + 文件名/文件夹日期不一致的可疑照片(跳过已一致的,避免全量重复 OCR)
+            if target == root and root in self._photo_dirs():
+                photos = []
+                for f in sorted(root.rglob("*")):
+                    if not f.is_file() or f.suffix.lower() not in IMG_SUFFIXES:
+                        continue
+                    rel = f.relative_to(root)
+                    if any(part.startswith("_") for part in rel.parts[:-1]):
+                        continue
+                    if len(rel.parts) == 1 or self._photo_mismatch_by_name(f):
+                        photos.append(f)
+            else:
+                photos = sorted(f for f in target.iterdir()
+                                if f.is_file() and f.suffix.lower() in IMG_SUFFIXES)
+        except OSError as e:
+            app_msg(self.root, "错误", f"无法读取目录: {e}", kind="error")
+            return
+        if not photos:
+            hint = ("根目录下没有散放照片,无需整理。\n\n"
+                    "把新照片直接放进根目录后再点「按日期整理」;\n"
+                    "若要核对/修正某一天已归档的照片,请先在左侧点选该日期文件夹。")
+            app_msg(self.root, "提示", hint)
+            return
+
+        self._photo_busy = True
+        self._photo_cancel = threading.Event()
+        self.photo_organize_btn.set_text("取消整理")
+        self.photo_organize_btn.set_style(bg=T.DANGER, fg="#FFFFFF", hover_bg=T.DANGER)
+        self._set_status(f"正在识别 0 / {len(photos)} 张照片...", "info")
+        threading.Thread(target=self._photo_organize_worker,
+                         args=(root, photos), daemon=True).start()
+
+    def _photo_organize_worker(self, root: Path, photos: list[Path]) -> None:
+        cancel = self._photo_cancel
+        changed, ok, unknown, failed = [], 0, [], []
+        total = len(photos)
+        for i, f in enumerate(photos, 1):
+            if cancel.is_set():
+                break
+            self.root.after(0, lambda idx=i, name=f.name: self._photo_organize_progress(idx, total, name))
+            d = self._photo_date_from_content(f)
+            if d is None:
+                unknown.append(str(f.relative_to(root)))
+                continue
+            day_dir = root / f"{d.year}年{d.month}月{d.day}日"
+            new_name = self._name_with_date(f.name, d)
+            expected = day_dir / new_name
+            if f == expected:
+                ok += 1
+                continue
+            try:
+                day_dir.mkdir(parents=True, exist_ok=True)
+                dst = expected
+                if dst.exists() and dst != f:
+                    stem, suffix = expected.stem, expected.suffix
+                    n = 1
+                    while (day_dir / f"{stem}_{n}{suffix}").exists():
+                        n += 1
+                    dst = day_dir / f"{stem}_{n}{suffix}"
+                shutil.move(str(f), str(dst))
+                changed.append(f"{f.relative_to(root)}  →  {dst.relative_to(root)}")
+            except OSError as e:
+                failed.append(f"{f.relative_to(root)}: {e}")
+        self.root.after(0, lambda: self._photo_organize_done(
+            root, total, changed, ok, unknown, failed, cancel.is_set()))
+
+    def _photo_organize_progress(self, idx: int, total: int, name: str) -> None:
+        self._set_status(f"正在识别 {idx} / {total} 张 · {name}", "info")
+        self.photo_info.config(text=f"正在识别 {idx} / {total} 张")
+
+    def _photo_organize_done(self, root: Path, total: int, changed: list[str], ok: int,
+                             unknown: list[str], failed: list[str], cancelled: bool) -> None:
+        self._photo_busy = False
+        self.photo_organize_btn.set_text("按日期整理")
+        self.photo_organize_btn.set_style(bg=T.PRIMARY, fg="#FFFFFF",
+                                          hover_bg=RoundedButton._darken(T.PRIMARY))
+        title = "照片整理已取消" if cancelled else "照片整理完成"
+        lines = [f"根目录: {root}",
+                 "日期来源: 照片画面内的收料单日期(不采信文件名/EXIF)",
+                 f"本次复核 {total} 张 | 已整理归位 {len(changed)} 张 | 本来就正确 {ok} 张"
+                 f" | 画面日期未识别 {len(unknown)} 张 | 失败 {len(failed)} 张"]
+        if cancelled:
+            lines.insert(0, "已手动取消,已完成的部分已生效。")
+        if changed:
+            lines.append("")
+            lines.append("【已整理】原位置 → 新位置(相对根目录)")
+            lines.extend("  " + item for item in changed[:40])
+            if len(changed) > 40:
+                lines.append(f"  …其余 {len(changed) - 40} 张")
+        if unknown:
+            lines.append("")
+            lines.append("【画面日期未识别,未改动】" + "、".join(unknown[:15])
+                         + ("…" if len(unknown) > 15 else ""))
+        if failed:
+            lines.append("")
+            lines.append("【移动失败】" + "\n  ".join(failed[:15]))
+        dlg = AppDialog(self.root, title,
+                        kind="warning" if (failed or cancelled) else "success", width=660)
+        dlg.set_subtitle("按收料单画面日期修正文件名并归入对应日期文件夹")
+        dlg.add_scroll_text("\n".join(lines), height=14)
+        dlg.add_button("关闭", dlg.close, primary=True, width=88)
+        dlg.show()
+        self._set_status(f"照片整理{'已取消' if cancelled else '完成'}: 已归位 {len(changed)} 张",
+                         "warn" if (failed or cancelled) else "ok")
+        self._refresh_photos()
+
+    _NAME_DATE_PATTERNS = (
+        re.compile(r"(20\d{2})\s*[年\-._/]\s*(\d{1,2})\s*[月\-._/]\s*(\d{1,2})"),
+        re.compile(r"(20\d{2})(\d{2})(\d{2})"),
+    )
+
+    @classmethod
+    def _name_with_date(cls, name: str, d: date) -> str:
+        """把文件名里的日期替换为 d,其余字符不变;原本无日期则加日期前缀."""
+        for idx, pat in enumerate(cls._NAME_DATE_PATTERNS):
+            m = pat.search(name)
+            if not m:
+                continue
+            raw = m.group(0)
+            if "年" in raw:
+                rep = f"{d.year}年{d.month}月{d.day}日"
+            elif idx == 0:
+                sep = next((s for s in "-_./" if s in raw), "-")
+                rep = f"{d.year:04d}{sep}{d.month:02d}{sep}{d.day:02d}"
+            else:
+                rep = f"{d.year:04d}{d.month:02d}{d.day:02d}"
+            return name[:m.start()] + rep + name[m.end():]
+        return f"{d.year:04d}{d.month:02d}{d.day:02d}_{name}"
+
+    @classmethod
+    def _date_from_name(cls, text: str) -> date | None:
+        """仅用于预筛可疑照片,不作为归档日期依据."""
+        for pat in cls._NAME_DATE_PATTERNS:
+            for m in pat.finditer(text or ""):
+                try:
+                    d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                    if 2000 <= d.year <= 2100:
+                        return d
+                except ValueError:
+                    continue
+        return None
+
+    @classmethod
+    def _photo_mismatch_by_name(cls, path: Path) -> bool:
+        """文件名日期与所在文件夹日期不一致(或缺失)时,才需要 OCR 复核."""
+        nd = cls._date_from_name(path.name)
+        dd = cls._date_from_name(path.parent.name)
+        return nd is None or dd is None or nd != dd
+
+    # ==============================================================
+    # 页面 3:运行日志
+    # ==============================================================
+    def _build_logs(self) -> None:
+        p = tk.Frame(self.content, bg=T.BG)
+        self._pages["logs"] = p
+        wrap = tk.Frame(p, bg=T.BG)
+        wrap.pack(fill="both", expand=True, padx=32, pady=24)
+        page_header(wrap, "", "查看识别运行记录与详细日志")
+
+        bar = tk.Frame(wrap, bg=T.BG)
+        bar.pack(fill="x", pady=(8, 12))
+        self._rbtn(bar, "打开日志目录", self._open_log_dir, "ghost", width=110, height=32).pack(side="left")
+        self._rbtn(bar, "清空显示", self._clear_log_view, "ghost", width=88, height=32).pack(side="left", padx=(6, 0))
+        self.log_filter = tk.StringVar(value="全部")
+        self._filter_btns: dict[str, RoundedButton] = {}
+        chip_box = tk.Frame(bar, bg=T.BG)
+        chip_box.pack(side="right")
+        for val, label, w in [("全部", "全部", 62), ("[RUN]", "[RUN]", 76),
+                              ("[IMG]", "[IMG]", 76), ("[OUTPUT]", "[OUTPUT]", 94)]:
+            b = RoundedButton(chip_box, label, lambda v=val: self._set_log_filter(v),
+                              bg="#EEF2F7", fg=T.TEXT2, hover_bg="#DDE8FE",
+                              outline="#DDE2EC", width=w, height=28, radius=14,
+                              font=(T.FONT, 9))
+            b.pack(side="left", padx=(4, 0))
+            self._filter_btns[val] = b
+        self._set_log_filter("全部", refresh=False)
+
+        body = tk.Frame(wrap, bg=T.BG)
+        body.pack(fill="both", expand=True)
+
+        # 左:运行记录(圆角日期卡片列表)
+        list_card = card(body)
+        list_card.pack(side="left", fill="both", padx=(0, 12))
+        list_card.configure(width=380)
+        tk.Label(list_card, text="运行记录", font=(T.FONT, 11, "bold"),
+                 fg=T.TEXT, bg=T.CARD).pack(anchor="w", padx=14, pady=(14, 8))
+        run_wrap = tk.Frame(list_card, bg=T.CARD)
+        run_wrap.pack(fill="both", expand=True, padx=(10, 4), pady=(0, 12))
+        self.run_list_canvas = tk.Canvas(run_wrap, bg=T.CARD, highlightthickness=0,
+                                         bd=0, cursor="hand2")
+        self.run_list_canvas.pack(side="left", fill="both", expand=True)
+        run_sb = RoundScrollbar(run_wrap, command=self.run_list_canvas.yview)
+        run_sb.pack(side="right", fill="y", padx=(4, 0))
+        self.run_list_canvas.config(yscrollcommand=run_sb.set)
+        self.run_list_canvas.bind("<Configure>", lambda e: self._render_run_list())
+        self.run_list_canvas.bind("<Button-1>", self._on_run_click)
+        self.run_list_canvas.bind("<MouseWheel>", self._on_run_wheel)
+        self._run_rows: list[dict] = []
+        self._selected_run_date: str | None = None
+
+        # 右:日志内容
+        log_card = card(body)
+        log_card.pack(side="right", fill="both", expand=True)
+        h = tk.Frame(log_card, bg=T.CARD)
+        h.pack(fill="x", padx=14, pady=(12, 6))
+        self.log_title = tk.Label(h, text="日志内容", font=(T.FONT, 11, "bold"), fg=T.TEXT, bg=T.CARD)
+        self.log_title.pack(side="left")
+        self.log_count = tk.Label(h, text="", font=T.F_TINY, fg=T.MUTED, bg=T.CARD)
+        self.log_count.pack(side="right")
+        log_body = tk.Frame(log_card, bg=T.CARD)
+        log_body.pack(fill="both", expand=True, padx=(14, 8), pady=(0, 14))
+        self.log_view = tk.Text(log_body, font=("Consolas", 9), bg="#FBFCFE",
+                                fg=T.TEXT2, relief="flat", wrap="none",
+                                highlightthickness=1, highlightbackground=T.BORDER)
+        self.log_view.pack(side="left", fill="both", expand=True)
+        log_sb = RoundScrollbar(log_body, command=self.log_view.yview)
+        log_sb.pack(side="right", fill="y", padx=(4, 0))
+        self.log_view.config(yscrollcommand=log_sb.set)
+        self.log_view.bind("<MouseWheel>",
+                           lambda e: self.log_view.yview_scroll(
+                               -1 * (e.delta // 120), "units"))
+        self.log_view.config(state="disabled")
+        self._log_full_text = ""
+
+    def _set_log_filter(self, val: str, refresh: bool = True) -> None:
+        """切换日志级别胶囊按钮."""
+        self.log_filter.set(val)
+        for k, b in getattr(self, "_filter_btns", {}).items():
+            active = (k == val)
+            b.set_style(bg=T.PRIMARY if active else "#EEF2F7",
+                        fg="#FFFFFF" if active else T.TEXT2,
+                        hover_bg=T.PRIMARY if active else "#DDE8FE",
+                        outline=None if active else "#DDE2EC")
+        if refresh:
+            if getattr(self, "_selected_run_date", None):
+                self._on_run_selected(date_str=self._selected_run_date)
+            else:
+                self._refresh_log_content()
+
+    def _render_run_list(self) -> None:
+        """把运行记录绘成圆角日期卡片(选中态蓝色高亮)."""
+        c = self.run_list_canvas
+        c.delete("all")
+        w = c.winfo_width()
+        if w < 60:
+            return
+        pad, row_h, gap = 10, 56, 8
+        card_w = w - pad * 2 - 4
+        for i, r in enumerate(self._run_rows):
+            y1 = 8 + i * (row_h + gap)
+            y2 = y1 + row_h
+            sel = (r.get("date", "") == self._selected_run_date)
+            round_rect(c, pad, y1, pad + card_w, y2, 12,
+                       T.PRIMARY_LT if sel else T.CHIP,
+                       T.PRIMARY if sel else T.BORDER, 1)
+            if sel:
+                c.create_rectangle(pad + 1, y1 + 12, pad + 5, y2 - 12,
+                                   fill=T.PRIMARY, outline="")
+            c.create_text(pad + 16, y1 + 19, text=r.get("date", "") or "未知日期",
+                          anchor="w", font=(T.FONT, 10, "bold"),
+                          fill=T.PRIMARY if sel else T.TEXT)
+            label, kind = run_outcome(
+                r, self._run_exit_codes.get(r.get("date", "")))
+            sw = min(104, max(56, len(label) * 10 + 18))
+            sx2, sx1 = pad + card_w - 10, pad + card_w - 10 - sw
+            badge_bg, badge_fg = OUTCOME_COLORS[kind]
+            round_rect(c, sx1, y1 + 9, sx2, y1 + 29, 10, badge_bg, None)
+            c.create_text((sx1 + sx2) // 2, y1 + 19, text=label,
+                          font=T.F_TINY, fill=badge_fg)
+            try:
+                ok_n = int(r.get("ok") or 0)
+                fail_n = int(r.get("fail") or 0)
+                yellow_n = int(r.get("yellow") or 0)
+            except ValueError:
+                ok_n = fail_n = yellow_n = 0
+            info = f"成功 {ok_n} · 失败 {fail_n}"
+            if yellow_n:
+                info += f" · 标黄 {yellow_n}"
+            c.create_text(pad + 16, y1 + 40, text=info, anchor="w",
+                          font=T.F_TINY, fill=T.MUTED)
+        total = 16 + len(self._run_rows) * (row_h + gap)
+        c.config(scrollregion=(0, 0, w, max(total, c.winfo_height())))
+
+    def _on_run_wheel(self, event) -> None:
+        c = self.run_list_canvas
+        sr = c.cget("scrollregion")
+        total = float(sr.split()[3]) if sr else float(max(1, c.winfo_height()))
+        first = c.yview()[0]
+        c.yview_moveto(max(0.0, min(1.0, first - event.delta / max(1.0, total))))
+
+    def _on_run_click(self, event) -> None:
+        c = self.run_list_canvas
+        sr = c.cget("scrollregion")
+        offset = float(sr.split()[3]) * c.yview()[0] if sr else 0.0
+        y = event.y + offset - 8
+        row_h, gap = 56, 8
+        idx = int(y // (row_h + gap))
+        if 0 <= idx < len(self._run_rows) and y % (row_h + gap) <= row_h:
+            self._on_run_selected(date_str=self._run_rows[idx].get("date", ""))
+
+    def _refresh_logs(self) -> None:
+        runs = self._all_runs()
+        # 运行记录只展示最近 7 个日期,每个日期保留最新一次,避免几个月的历史日志刷屏
+        seen = set()
+        rows = []
+        for r in runs:
+            date_key = r.get("date", "")
+            if date_key in seen:
+                continue
+            seen.add(date_key)
+            rows.append(r)
+            if len(rows) >= 7:
+                break
+        self._run_rows = rows
+        if rows:
+            self._selected_run_date = rows[0].get("date", "")
+            self._on_run_selected(date_str=self._selected_run_date)
+        else:
+            self._selected_run_date = None
+            self._log_full_text = "(暂无日志记录)"
+            self._refresh_log_content()
+            self.log_title.config(text="日志内容")
+            self._render_run_list()
+
+    def _load_run_log(self, date_str: str) -> list[str]:
+        """只取指定日期最后一次运行的日志(明细行 + 收尾 [RUN]),不串入其他运行或历史文件.
+
+        单次运行在日志文件中的结构是先若干明细行、最后一条 [RUN] 汇总行,
+        因此按 [RUN] 切块,只保留 [RUN] 中 date=date_str 的那一块。
+        """
+        for f in self._log_files():
+            try:
+                lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            buf: list[str] = []
+            matched: list[str] | None = None
+            for line in lines:
+                buf.append(line)
+                if "[RUN]" in line:
+                    if f"date={date_str}" in line:
+                        matched = buf
+                    buf = []
+            if matched is not None:
+                return matched
+        return []
+
+    def _refresh_log_content(self) -> None:
+        filt = self.log_filter.get()
+        lines = self._log_full_text.splitlines()
+        if filt != "全部":
+            lines = [ln for ln in lines if filt in ln]
+        text = "\n".join(lines)
+        self.log_count.config(text=f"{len(lines)} 行")
+        self.log_view.config(state="normal")
+        self.log_view.delete("1.0", "end")
+        self.log_view.insert("1.0", text)
+        self.log_view.config(state="disabled")
+
+    def _on_run_selected(self, event=None, date_str=None) -> None:
+        if date_str is None:
+            date_str = getattr(self, "_selected_run_date", None)
+        if not date_str:
+            return
+        self._selected_run_date = date_str
+        self._render_run_list()
+        keep = self._load_run_log(date_str)
+        filt = self.log_filter.get()
+        if filt != "全部":
+            keep = [ln for ln in keep if filt in ln]
+        self._log_full_text = "\n".join(keep)
+        self.log_view.config(state="normal")
+        self.log_view.delete("1.0", "end")
+        self.log_view.insert("1.0", "\n".join(keep) if keep else "(该日期无详细日志)")
+        self.log_view.config(state="disabled")
+        self.log_count.config(text=f"{len(keep)} 行")
+        self.log_title.config(text=f"日志内容 · {date_str}")
+
+    def _clear_log_view(self) -> None:
+        self.log_view.config(state="normal")
+        self.log_view.delete("1.0", "end")
+        self.log_view.config(state="disabled")
+
+    # ==============================================================
+    # 页面 4:配置
+    # ==============================================================
+    def _build_settings(self) -> None:
+        p = tk.Frame(self.content, bg=T.BG)
+        self._pages["settings"] = p
+        wrap = tk.Frame(p, bg=T.BG)
+        wrap.pack(fill="both", expand=True, padx=32, pady=24)
+        page_header(wrap, "", "数据源车间、定时任务与识别参数")
+
+        outer = tk.Frame(wrap, bg=T.BG)
+        outer.pack(fill="both", expand=True, pady=(8, 0))
+
+        # 左列:数据源 + 识别参数
+        left = tk.Frame(outer, bg=T.BG)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 12))
+        src_card = card(left)
+        src_card.pack(fill="both", expand=True, pady=(0, 12))
+        card_head(src_card, "folder", T.PRIMARY_LT, T.PRIMARY,
+                  "数据源车间", "每个根目录下按日期子目录存放照片")
+        lr = tk.Frame(src_card, bg=T.CARD)
+        lr.pack(fill="both", expand=True, padx=16)
+        self.input_list = RoundListbox(lr, height=8)
+        self.input_list.pack(fill="both", expand=True)
+        sbtns = tk.Frame(src_card, bg=T.CARD)
+        sbtns.pack(fill="x", padx=16, pady=12)
+        self._rbtn(sbtns, "＋ 添加", self._add_input_root, "ghost", width=88, height=32).pack(side="left", padx=(0, 6))
+        self._rbtn(sbtns, "－ 删除", self._remove_input_root, "ghost", width=88, height=32).pack(side="left", padx=(0, 6))
+        self.save_btn = self._rbtn(sbtns, "保存配置", self._save_config, "primary", width=100, height=32)
+        self.save_btn.pack(side="left")
+
+        ocr_card = card(left)
+        ocr_card.pack(fill="x")
+        card_head(ocr_card, "settings", T.WARN_LT, T.WARN, "识别参数")
+        orow = tk.Frame(ocr_card, bg=T.CARD)
+        orow.pack(fill="x", padx=16, pady=(0, 6))
+        tk.Label(orow, text="置信度阈值:", font=(T.FONT, 10), fg=T.TEXT2, bg=T.CARD).pack(side="left")
+        self.conf_entry = RoundEntry(orow, width=7)
+        self.conf_entry.pack(side="left", padx=(8, 0))
+        tk.Label(orow, text="并行线程:", font=(T.FONT, 10), fg=T.TEXT2, bg=T.CARD).pack(side="left", padx=(20, 0))
+        self.workers_entry = RoundEntry(orow, width=5)
+        self.workers_entry.pack(side="left", padx=(8, 0))
+        tk.Label(ocr_card, text="阈值越高越严格;线程数按 CPU 核数调整(默认 8)",
+                 font=(T.FONT, 9), fg=T.MUTED, bg=T.CARD).pack(anchor="w", padx=16, pady=(8, 14))
+
+        # 右列:定时任务 + 工具
+        right = tk.Frame(outer, bg=T.BG)
+        right.pack(side="right", fill="y")
+        rc = card(right)
+        rc.pack(fill="x")
+        rc.configure(width=340)
+        card_head(rc, "clock", T.SUCCESS_LT, T.SUCCESS, "定时任务")
+        trow = tk.Frame(rc, bg=T.CARD)
+        trow.pack(fill="x", padx=16)
+        self.task_enabled = tk.BooleanVar(value=False)
+        RoundToggle(trow, "启用每日自动运行", variable=self.task_enabled).pack(side="left")
+        trow2 = tk.Frame(rc, bg=T.CARD)
+        trow2.pack(fill="x", padx=16, pady=(12, 0))
+        tk.Label(trow2, text="执行时间", font=(T.FONT, 10), fg=T.TEXT2, bg=T.CARD).pack(side="left")
+        self.task_hour = RoundCombo(trow2, values=[f"{h:02d}" for h in range(24)], width=54)
+        self.task_hour.pack(side="left", padx=(10, 2))
+        tk.Label(trow2, text=":", font=(T.FONT, 11, "bold"), fg=T.TEXT, bg=T.CARD).pack(side="left")
+        self.task_minute = RoundCombo(trow2, values=[f"{m:02d}" for m in range(0, 60, 5)], width=54)
+        self.task_minute.pack(side="left", padx=(2, 0))
+        self._rbtn(trow2, "应用", self._apply_task, "primary", width=68, height=30).pack(side="left", padx=(12, 0))
+        self.task_status_lbl = RoundBadge(rc, text="未启用", bg="#E8EAED", fg=T.TEXT2)
+        self.task_status_lbl.pack(anchor="w", padx=16, pady=(12, 4))
+        tk.Label(rc, text="将创建 Windows 计划任务,每日自动运行日报识别。",
+                 font=T.F_TINY, fg=T.MUTED, bg=T.CARD, wraplength=300,
+                 justify="left").pack(anchor="w", padx=16, pady=(0, 16))
+
+        tool_card = card(right)
+        tool_card.pack(fill="x", pady=(12, 0))
+        card_head(tool_card, "help", T.PRIMARY_LT, T.PRIMARY, "工具")
+        self.auto_open_var = tk.BooleanVar(
+            value=self.cp.getboolean("gui", "auto_open_excel", fallback=True))
+        RoundToggle(tool_card, "识别完成后自动打开表格",
+                    variable=self.auto_open_var, width=248, height=30).pack(
+                        anchor="w", padx=16, pady=(0, 10))
+        self.auto_open_var.trace_add("write", lambda *_: self._save_auto_open())
+        self._rbtn(tool_card, "打开日志目录", self._open_log_dir, "ghost", width=140, height=32).pack(padx=16, pady=(0, 6))
+        self._rbtn(tool_card, "打开车间目录", self._open_output_dir, "ghost", width=140, height=32).pack(padx=16, pady=(0, 6))
+        self._rbtn(tool_card, "使用说明", self._open_help, "ghost", width=140, height=32).pack(padx=16, pady=(0, 6))
+        self._rbtn(tool_card, "命令行帮助", self._show_cli_help, "ghost", width=140, height=32).pack(padx=16, pady=(0, 14))
+
+        hour, minute = DEFAULT_TASK_TIME.split(":")
+        self.task_hour.set(hour)
+        self.task_minute.set(minute)
+
+    def _refresh_settings(self) -> None:
+        self.input_list.delete(0, "end")
+        for r in self._input_roots():
+            try:
+                rel = r.resolve().relative_to(base_dir().resolve())
+                disp = f"./{rel.as_posix()}"
+            except ValueError:
+                disp = str(r)
+            self.input_list.insert("end", disp)
+        try:
+            self.conf_entry.delete(0, "end")
+            self.conf_entry.insert(0, self.cp["ocr"].get("confidence_threshold", "0.85"))
+            self.workers_entry.delete(0, "end")
+            self.workers_entry.insert(0, self.cp["ocr"].get("workers", "8"))
+        except (KeyError, configparser.Error):
+            pass
+        exists = self._task_exists()
+        self.task_enabled.set(exists)
+        if exists:
+            self.task_status_lbl.config(text="已启用", bg=T.SUCCESS_LT, fg=T.SUCCESS)
+        else:
+            self.task_status_lbl.config(text="未启用", bg="#E8EAED", fg=T.TEXT2)
+        if hasattr(self, "auto_open_var"):
+            self.auto_open_var.set(
+                self.cp.getboolean("gui", "auto_open_excel", fallback=True))
+
+    def _save_auto_open(self) -> None:
+        """自动打开表格开关即时生效并写入 config.ini,无需再点保存配置."""
+        try:
+            if not self.cp.has_section("gui"):
+                self.cp.add_section("gui")
+            self.cp["gui"]["auto_open_excel"] = (
+                "true" if self.auto_open_var.get() else "false")
+            with self.cfg_path.open("w", encoding="utf-8") as f:
+                self.cp.write(f)
+        except (OSError, configparser.Error):
+            pass
 
     def _to_config_path(self, abs_path: str) -> str:
-        """把用户选择的绝对路径尽量转成 ./相对路径,便于移植."""
         try:
             p = Path(abs_path).resolve()
-            base = base_dir().resolve()
-            rel = p.relative_to(base)
+            rel = p.relative_to(base_dir().resolve())
             return f"./{rel.as_posix()}"
         except ValueError:
             return abs_path
 
     def _add_input_root(self) -> None:
         d = filedialog.askdirectory(title="选择数据源根目录")
-        if not d:
-            return
-        path = self._to_config_path(d)
-        self.input_list.insert("end", path)
+        if d:
+            self.input_list.insert("end", self._to_config_path(d))
 
     def _remove_input_root(self) -> None:
         idx = self.input_list.curselection()
@@ -554,80 +2238,18 @@ class ConfigApp:
     def _save_config(self) -> None:
         roots = [self.input_list.get(i) for i in range(self.input_list.size())]
         self.cp["paths"]["input_roots"] = ", ".join(roots)
-        # 日报_dir 不在 UI 暴露，保留原值（若存在）
-
+        try:
+            self.cp["ocr"]["confidence_threshold"] = self.conf_entry.get().strip() or "0.85"
+            self.cp["ocr"]["workers"] = self.workers_entry.get().strip() or "8"
+        except (KeyError, configparser.Error):
+            pass
         self.cfg_path.parent.mkdir(parents=True, exist_ok=True)
         with self.cfg_path.open("w", encoding="utf-8") as f:
             self.cp.write(f)
         self._set_status("配置已保存", "ok")
-        self._refresh_dashboard()
-
-    def _open_help(self) -> None:
-        help_path = base_dir() / "使用说明.txt"
-        if not help_path.exists():
-            messagebox.showwarning("提示", f"未找到 {help_path}")
-            return
-        try:
-            os.startfile(str(help_path))
-        except Exception as e:
-            messagebox.showerror("错误", f"无法打开使用说明: {e}")
-
-    def _show_cli_help(self) -> None:
-        """弹出命令行参数帮助."""
-        help_text = (
-            "ly-OA 命令行参数\n\n"
-            "ly-oa.exe\n"
-            "  无参数时打开本配置界面。\n\n"
-            "ly-oa.exe --day YYYY-MM-DD\n"
-            "  手动跑指定日期，扫描 config.ini 中所有数据源。\n\n"
-            "ly-oa.exe --auto\n"
-            "  跑昨天，用于 Windows 定时任务。\n\n"
-            "ly-oa.exe --input <目录> [--date YYYY-MM-DD]\n"
-            "  单目录调试，日期优先用 --date，否则从目录名解析。\n\n"
-            "ly-oa.exe --gui\n"
-            "  强制打开配置界面。\n\n"
-            "ly-oa.exe --help\n"
-            "  显示本帮助。"
-        )
-        messagebox.showinfo("帮助", help_text)
-
-    def _open_log_dir(self) -> None:
-        d = base_dir() / "logs"
-        d.mkdir(parents=True, exist_ok=True)
-        try:
-            os.startfile(str(d))
-        except Exception as e:
-            messagebox.showerror("错误", f"无法打开日志目录: {e}")
-
-    def _open_output_dir(self) -> None:
-        """打开第一个数据源根目录(日报输出位置)."""
-        roots = [p.strip() for p in self.cp["paths"].get("input_roots", "").split(",") if p.strip()]
-        if not roots:
-            messagebox.showwarning("提示", "未配置数据源根目录，请先添加")
-            return
-        first = roots[0]
-        p = Path(first)
-        if not p.is_absolute():
-            p = base_dir() / p
-        p = p.resolve()
-        if not p.exists():
-            messagebox.showwarning("提示", f"目录不存在: {p}")
-            return
-        try:
-            os.startfile(str(p))
-        except Exception as e:
-            messagebox.showerror("错误", f"无法打开目录: {e}")
-
-    def _refresh_task_status(self) -> None:
-        exists = self._task_exists()
-        self.task_enabled.set(exists)
-        if exists:
-            self.task_status_lbl.config(text="已启用", bg=self.C_SUCCESS, fg="white")
-        else:
-            self.task_status_lbl.config(text="未启用", bg="#d5dbe3", fg="#33475b")
-
+        app_msg(self.root, "完成", "配置已保存", kind="success")
+    # ---------------- 定时任务 ----------------
     def _task_exists(self) -> bool:
-        """定时任务是否存在(30 秒缓存;查询进行中时先返回旧值,不阻塞界面)."""
         now = time.monotonic()
         if now - self._task_cache[0] < 30:
             return self._task_cache[1]
@@ -635,204 +2257,230 @@ class ConfigApp:
             return self._task_cache[1]
         self._task_querying.set()
         try:
-            exists = False
-            try:
-                result = subprocess.run(
-                    ["schtasks", "/query", "/tn", DEFAULT_TASK_NAME, "/fo", "list"],
-                    capture_output=True, text=True, encoding="gbk", check=False,
-                )
-                exists = result.returncode == 0 and DEFAULT_TASK_NAME in result.stdout
-            except Exception:
-                exists = False
+            result = subprocess.run(
+                ["schtasks", "/query", "/tn", DEFAULT_TASK_NAME, "/fo", "list"],
+                capture_output=True, text=True, encoding="gbk", check=False)
+            exists = result.returncode == 0 and DEFAULT_TASK_NAME in result.stdout
             self._task_cache = (time.monotonic(), exists)
             return exists
+        except Exception:
+            return False
         finally:
             self._task_querying.clear()
 
     def _prefetch_task_status(self) -> None:
-        """后台查询定时任务状态,完成后刷新界面标签."""
-        self._task_exists()  # 填入缓存
-        self.root.after(0, self._refresh_task_status)
+        self._task_exists()
+        self.root.after(0, lambda: self._refresh_task_status())
+
+    def _refresh_task_status(self) -> None:
+        exists = self._task_exists()
+        self.task_enabled.set(exists)
+        if exists:
+            self.task_status_lbl.config(text="已启用", bg=T.SUCCESS_LT, fg=T.SUCCESS)
+        else:
+            self.task_status_lbl.config(text="未启用", bg="#E8EAED", fg=T.TEXT2)
 
     def _apply_task(self) -> None:
         exe_path = self._get_exe_path()
         if self.task_enabled.get():
             time_str = f"{self.task_hour.get()}:{self.task_minute.get()}"
-            cmd = [
-                "schtasks", "/create", "/tn", DEFAULT_TASK_NAME,
-                "/tr", f'"{exe_path}" --auto',
-                "/sc", "daily", "/st", time_str, "/f",
-            ]
+            cmd = ["schtasks", "/create", "/tn", DEFAULT_TASK_NAME,
+                   "/tr", f'"{exe_path}" --auto', "/sc", "daily", "/st", time_str, "/f"]
             action = "创建"
         else:
             cmd = ["schtasks", "/delete", "/tn", DEFAULT_TASK_NAME, "/f"]
             action = "删除"
-
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, encoding="gbk", check=False)
             if result.returncode == 0:
                 self._set_status(f"定时任务{action}成功", "ok")
-                self._task_cache = (0.0, False)  # 失效缓存,立即反映新状态
+                self._task_cache = (0.0, False)
                 self._refresh_task_status()
-                self._refresh_dashboard()
+                app_msg(self.root, "完成", f"定时任务{action}成功", kind="success")
             else:
                 err = result.stderr.strip() or result.stdout.strip()
-                self._set_status(f"定时任务{action}失败: {err}", "error")
-                messagebox.showerror("错误", f"定时任务{action}失败:\n{err}")
+                self._set_status(f"定时任务{action}失败", "error")
+                app_msg(self.root, "错误", f"定时任务{action}失败:\n{err}", kind="error")
         except Exception as e:
-            self._set_status(f"定时任务{action}失败: {e}", "error")
-            messagebox.showerror("错误", str(e))
-
+            self._set_status(f"定时任务{action}失败", "error")
+            app_msg(self.root, "错误", str(e), kind="error")
     def _get_exe_path(self) -> str:
         if getattr(sys, "frozen", False):
             return str(Path(sys.executable).resolve())
-        # 开发模式:定位到打包后的 exe 或当前解释器脚本
         exe = base_dir() / "dist" / "ly-oa.exe"
         if exe.exists():
             return str(exe.resolve())
         return str((base_dir() / "run.py").resolve())
 
-    # ------------------------------------------------------------------
-    # 手动执行逻辑
-    # ------------------------------------------------------------------
-
+    # ---------------- 工具入口 ----------------
+    def _open_help(self) -> None:
+        hp = base_dir() / "使用说明.txt"
+        if not hp.exists():
+            app_msg(self.root, "提示", f"未找到 {hp}", kind="warning")
+            return
+        try:
+            os.startfile(str(hp))
+        except Exception as e:
+            app_msg(self.root, "错误", str(e), kind="error")
+    def _show_cli_help(self) -> None:
+        text = ("ly-OA 命令行参数\n\n"
+                "ly-oa.exe              无参数打开本界面\n"
+                "ly-oa.exe --day YYYY-MM-DD   跑指定日期\n"
+                "ly-oa.exe --auto        跑昨天(定时任务用)\n"
+                "ly-oa.exe --input <目录> [--date YYYY-MM-DD]  单目录调试\n"
+                "ly-oa.exe --gui         强制打开界面\n")
+        app_msg(self.root, "帮助", text)
+    def _open_log_dir(self) -> None:
+        raw = self.cp["paths"].get("log_dir", "./logs")
+        p = Path(raw)
+        d = p if p.is_absolute() else base_dir() / p
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(d))
+        except Exception as e:
+            app_msg(self.root, "错误", str(e), kind="error")
+    def _open_output_dir(self) -> None:
+        roots = self._input_roots()
+        if not roots:
+            app_msg(self.root, "提示", "未配置数据源根目录", kind="warning")
+            return
+        p = roots[0].resolve()
+        if not p.exists():
+            app_msg(self.root, "提示", f"目录不存在: {p}", kind="warning")
+            return
+        try:
+            os.startfile(str(p))
+        except Exception as e:
+            app_msg(self.root, "错误", str(e), kind="error")
+    # ---------------- 运行控制 ----------------
     def _is_running(self) -> bool:
         with self._running_lock:
             return self._running_proc is not None and self._running_proc.poll() is None
 
     def _set_running(self, running: bool) -> None:
-        """切换所有运行相关按钮(含概览页快捷按钮)的可用状态."""
         state = "disabled" if running else "normal"
-        for b in self._run_btns:
+        for b in [self.tb_run_btn, self.save_btn]:
             if b is not None:
-                b.config(state=state)
-
-    def _append_log(self, text: str) -> None:
-        """线程安全地追加日志到显示区."""
-        def _do():
-            self.log_text.config(state="normal")
-            self.log_text.insert("end", text)
-            self.log_text.see("end")
-            # 限制最大行数
-            lines = int(self.log_text.index("end-1c").split(".")[0])
-            if lines > 80:
-                self.log_text.delete("1.0", f"{lines - 80}.0")
-            self.log_text.config(state="disabled")
-        self.root.after(0, _do)
-
-    def _clear_log(self) -> None:
-        self.log_text.config(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.config(state="disabled")
+                try:
+                    b.config(state=state)
+                except Exception:
+                    pass
 
     def _run_yesterday(self) -> None:
         yesterday = (date.today() - timedelta(days=1)).isoformat()
-        self.date_entry.delete(0, "end")
-        self.date_entry.insert(0, yesterday)
         self._run_for_date(yesterday)
 
     def _run_selected_day(self) -> None:
-        date_str = self.date_entry.get().strip()
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
-            messagebox.showwarning("提示", "日期格式应为 YYYY-MM-DD，例如 2026-08-11")
-            return
-        self._run_for_date(date_str)
+        d = AppDialog(self.root, "跑指定日期", kind="info", width=420)
+        d.set_subtitle("手动补跑某一天的收料单识别")
+        entry = d.add_entry("日期:", (date.today() - timedelta(days=1)).isoformat(), width=18)
+        d.add_note("将扫描所有数据源车间中该日期的文件夹")
 
-    def _run_for_date(self, date_str: str) -> None:
+        def go():
+            ds = entry.get().strip()
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", ds):
+                app_msg(d, "提示", "日期格式应为 YYYY-MM-DD", kind="warning")
+                return
+            d.close()
+            self._run_for_date(ds)
+
+        d.add_button("取消", lambda: d.close())
+        d.add_button("开始识别", go, primary=True, width=100)
+        d.show()
+
+    def _run_for_date(self, date_str: str, input_override: Path | None = None) -> None:
         if self._is_running():
-            messagebox.showwarning("提示", "已有任务正在运行，请等待完成")
+            app_msg(self.root, "提示", "已有任务正在运行,请等待完成", kind="warning")
             return
-
-        # 先保存配置，确保用最新配置跑
-        self._save_config()
+        self._save_config_quiet()
 
         exe_path = self._get_exe_path()
+        extra = []
+        if input_override is not None:
+            extra = ["--input", str(input_override)]
         if getattr(sys, "frozen", False):
-            cmd = [exe_path, "--day", date_str, "--no-notify"]
+            cmd = [exe_path, "--day", date_str, "--no-notify"] + extra
         else:
-            # 开发模式：用当前解释器跑模块
             if exe_path.endswith("run.py"):
-                cmd = [sys.executable, "-m", "src.main", "--day", date_str, "--no-notify"]
+                cmd = [sys.executable, "-m", "src.main", "--day", date_str, "--no-notify"] + extra
             else:
-                cmd = [exe_path, "--day", date_str, "--no-notify"]
+                cmd = [exe_path, "--day", date_str, "--no-notify"] + extra
 
-        self._clear_log()
-        self._append_log(f"开始执行: {' '.join(cmd)}\n")
+        # 记录运行前的日志字节偏移,完成后只读本次新增内容,避免打开历史表格
+        try:
+            cfg_now = Config.load()
+            log_now = cfg_now.log_dir / f"ly-oa_{date_str.replace('-', '')}.log"
+            self._run_log_offset[date_str] = (
+                log_now.stat().st_size if log_now.exists() else 0)
+        except Exception:
+            self._run_log_offset.pop(date_str, None)
+
         self._set_status(f"正在识别 {date_str}…", "running")
         self._set_running(True)
-        self._select_card("run")  # 切回执行任务卡片
 
-        def _reader():
+        def reader():
+            rc = -1
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True, encoding="utf-8", errors="replace")
                 with self._running_lock:
                     self._running_proc = proc
                 for line in proc.stdout:
-                    self._append_log(line)
+                    pass
                 proc.wait()
-            except Exception as e:
-                self._append_log(f"\n启动失败: {e}\n")
+                rc = proc.returncode
+            except Exception:
+                rc = -1
             finally:
-                self.root.after(0, lambda: self._finish_run(date_str))
+                self.root.after(0, lambda code=rc: self._finish_run(date_str, code))
 
-        threading.Thread(target=_reader, daemon=True).start()
+        threading.Thread(target=reader, daemon=True).start()
 
-
-
-
+    def _save_config_quiet(self) -> None:
+        """运行前静默保存当前配置(不弹提示)."""
+        try:
+            roots = [self.input_list.get(i) for i in range(self.input_list.size())]
+            if roots:
+                self.cp["paths"]["input_roots"] = ", ".join(roots)
+            with self.cfg_path.open("w", encoding="utf-8") as f:
+                self.cp.write(f)
+        except Exception:
+            pass
 
     def _generate_summary(self) -> None:
-        """扫描所有数据源目录下的日报,按天汇总车数与总净重,生成一张新表."""
         try:
             cfg = Config.load()
         except Exception as e:
-            messagebox.showerror("错误", f"读取配置失败: {e}")
+            app_msg(self.root, "错误", f"读取配置失败: {e}", kind="error")
             return
-
         roots = list(cfg.input_roots)
         if not roots:
-            messagebox.showwarning("提示", "未配置数据源根目录，请先在“数据源根目录”中添加。")
+            app_msg(self.root, "提示", "未配置数据源根目录", kind="warning")
             return
-
-        # 弹出参数对话框:时间段 + 两个车间 + 货品名
         params = self._ask_summary_params(roots)
         if params is None:
             return
         start, end, out_ws, in_ws = params
 
-        # 输出到第一个数据源根目录的上一级,文件名按时间段规则
         from .summarize import summary_filename
         out_dir = roots[0].parent
         out_path = out_dir / summary_filename(start, end)
-
-        # 参考模板:用 参考模板 目录下的「统计」汇总模板
-        # 注意排除日报模板(文件名含“日统计表”),避免误选
         tpl_dir = base_dir() / "参考模板"
         tpl = None
         if tpl_dir.exists():
-            cands = [
-                f for f in sorted(tpl_dir.iterdir())
-                if not f.name.startswith("~$") and f.suffix == ".xlsx"
-                and "统计" in f.name and "日统计表" not in f.name
-            ]
+            cands = [f for f in sorted(tpl_dir.iterdir())
+                     if not f.name.startswith("~$") and f.suffix == ".xlsx"
+                     and "统计" in f.name and "日统计表" not in f.name]
             if cands:
                 tpl = cands[0]
         if tpl is None:
-            messagebox.showwarning("提示", f"未找到统计汇总模板，请把汇总模板放到 {tpl_dir}")
+            app_msg(self.root, "提示", f"未找到统计汇总模板,请放到 {tpl_dir}", kind="warning")
             return
 
         self._set_status("正在生成汇总表…", "running")
         self._set_running(True)
-        self._append_log(f"\n开始生成汇总表: {out_path}\n")
 
-        def _worker():
+        def worker():
             try:
                 from .summarize import summarize_roots
                 n, p = summarize_roots(roots, start, end, out_ws, in_ws, tpl, out_path)
@@ -840,152 +2488,123 @@ class ConfigApp:
             except Exception as e:
                 self.root.after(0, lambda: self._summary_done(0, out_path, e))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=True).start()
 
     def _ask_summary_params(self, roots: list[Path]):
-        """弹窗收集时间段和两个车间名.返回 (start, end, out_ws, in_ws) 或 None."""
-        win = tk.Toplevel(self.root)
-        win.title("生成汇总表")
-        win.transient(self.root)
-        win.grab_set()
-        win.resizable(False, False)
-
         names = [r.name for r in roots]
-        # 默认:第一个车间→发出,第二个(或第一个)→收到
         out_default = names[0] if names else ""
         in_default = names[1] if len(names) > 1 else out_default
+        d = AppDialog(self.root, "生成汇总表", kind="info", width=440)
+        d.set_subtitle("按时间段统计车数与净重")
+        tk.Label(d.body, text="统计时间段", font=(T.FONT, 10, "bold"),
+                 fg=T.TEXT, bg=T.CARD, anchor="w").pack(fill="x", pady=(0, 2))
+        se = d.add_entry("开始日期:", date.today().replace(day=1).isoformat(), width=16)
+        ee = d.add_entry("结束日期:", date.today().isoformat(), width=16)
+        tk.Label(d.body, text="车间对应", font=(T.FONT, 10, "bold"),
+                 fg=T.TEXT, bg=T.CARD, anchor="w").pack(fill="x", pady=(10, 2))
+        ob = d.add_combo("发出车间:", names, out_default, width=15)
+        ib = d.add_combo("收到车间:", names, in_default, width=15)
 
-        pad = {"padx": 12, "pady": 6}
-        tk.Label(win, text="统计时间段", font=("Microsoft YaHei", 10, "bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", **pad)
-
-        tk.Label(win, text="开始日期:", font=("Microsoft YaHei", 9)).grid(row=1, column=0, sticky="e", padx=(12, 6), pady=4)
-        start_entry = tk.Entry(win, font=("Microsoft YaHei", 9), width=16)
-        start_entry.grid(row=1, column=1, sticky="w", padx=(0, 12), pady=4)
-        start_entry.insert(0, (date.today().replace(day=1)).isoformat())
-
-        tk.Label(win, text="结束日期:", font=("Microsoft YaHei", 9)).grid(row=2, column=0, sticky="e", padx=(12, 6), pady=4)
-        end_entry = tk.Entry(win, font=("Microsoft YaHei", 9), width=16)
-        end_entry.grid(row=2, column=1, sticky="w", padx=(0, 12), pady=4)
-        end_entry.insert(0, date.today().isoformat())
-
-        tk.Label(win, text="格式:2026-07-23", fg="gray", font=("Microsoft YaHei", 8)).grid(
-            row=3, column=0, columnspan=2, sticky="w", padx=12)
-
-        tk.Label(win, text="车间对应", font=("Microsoft YaHei", 10, "bold")).grid(
-            row=4, column=0, columnspan=2, sticky="w", **pad)
-
-        tk.Label(win, text="发出车间(DE列):", font=("Microsoft YaHei", 9)).grid(row=5, column=0, sticky="e", padx=(12, 6), pady=4)
-        out_box = ttk.Combobox(win, values=names, width=16, state="readonly")
-        out_box.grid(row=5, column=1, sticky="w", padx=(0, 12), pady=4)
-        out_box.set(out_default)
-
-        tk.Label(win, text="收到车间(FG列):", font=("Microsoft YaHei", 9)).grid(row=6, column=0, sticky="e", padx=(12, 6), pady=4)
-        in_box = ttk.Combobox(win, values=names, width=16, state="readonly")
-        in_box.grid(row=6, column=1, sticky="w", padx=(0, 12), pady=4)
-        in_box.set(in_default)
-
-        result = {"value": None}
-
-        def _ok():
+        def ok():
             try:
-                s = datetime.strptime(start_entry.get().strip(), "%Y-%m-%d").date()
-                e = datetime.strptime(end_entry.get().strip(), "%Y-%m-%d").date()
+                s = datetime.strptime(se.get().strip(), "%Y-%m-%d").date()
+                e = datetime.strptime(ee.get().strip(), "%Y-%m-%d").date()
             except ValueError:
-                messagebox.showwarning("提示", "日期格式应为 YYYY-MM-DD", parent=win)
+                app_msg(d, "提示", "日期格式应为 YYYY-MM-DD", kind="warning")
                 return
             if e < s:
-                messagebox.showwarning("提示", "结束日期不能早于开始日期", parent=win)
+                app_msg(d, "提示", "结束日期不能早于开始日期", kind="warning")
                 return
-            result["value"] = (s, e, out_box.get(), in_box.get())
-            win.destroy()
+            d.close((s, e, ob.get(), ib.get()))
 
-        btn_frame = tk.Frame(win)
-        btn_frame.grid(row=7, column=0, columnspan=2, pady=(8, 12))
-        self._rbtn(btn_frame, "生成", _ok, "primary", width=88, height=32).pack(side="left", padx=(0, 8))
-        self._rbtn(btn_frame, "取消", win.destroy, "ghost", width=72, height=32).pack(side="left")
+        d.add_button("取消", lambda: d.close())
+        d.add_button("生成", ok, primary=True, width=88)
+        return d.show()
 
-        win.wait_window()
-        return result["value"]
-
-    def _summary_done(self, n: int, out_path: Path, err: Exception | None) -> None:
+    def _summary_done(self, n: int, out_path: Path, err) -> None:
         self._set_running(False)
         if err is not None:
             self._set_status(f"汇总失败: {err}", "error")
-            self._append_log(f"汇总失败: {err}\n")
-            messagebox.showerror("错误", f"生成汇总表失败:\n{err}")
+            app_msg(self.root, "错误", f"生成汇总表失败:\n{err}", kind="error")
             return
-        msg = f"已汇总 {n} 份日报\n输出: {out_path}"
         self._set_status(f"汇总完成: {n} 份日报", "ok")
-        self._append_log(f"汇总完成: {msg}\n")
-        messagebox.showinfo("汇总完成", msg)
+        app_msg(self.root, "汇总完成", f"已汇总 {n} 份日报\n输出: {out_path}", kind="success")
         try:
             os.startfile(str(out_path))
         except Exception:
             pass
         self._refresh_dashboard()
 
-    def _finish_run(self, date_str: str) -> None:
+    def _finish_run(self, date_str: str, exit_code=None) -> None:
         with self._running_lock:
-            proc = self._running_proc
             self._running_proc = None
-
         self._set_running(False)
+        if exit_code is not None:
+            self._run_exit_codes[date_str] = exit_code
 
-        # 尝试从日志文件读取汇总与本次生成的输出文件
+        offset = self._run_log_offset.pop(date_str, None)
         summary = ""
-        output_files: list[str] = []
+        rec = {"date": date_str, "status": ""}
+        output_files = []
         try:
             cfg = Config.load()
             log_path = cfg.log_dir / f"ly-oa_{date_str.replace('-', '')}.log"
             if log_path.exists():
-                with log_path.open("r", encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()
+                lines = read_run_log_lines(log_path, offset)
                 for line in reversed(lines):
                     if "总计:" in line:
                         summary = line.strip()
                         break
                 if not summary and lines:
                     summary = lines[-1].strip()
-                # 收集本次生成的输出文件([OUTPUT] 行)
+                for line in reversed(lines):
+                    if "[RUN]" in line and f"date={date_str}" in line:
+                        for key in ("status", "ok", "fail", "yellow"):
+                            m = re.search(rf"\b{key}=(\S+)", line)
+                            if m:
+                                rec[key] = m.group(1)
+                        break
                 for line in lines:
                     if "[OUTPUT]" in line:
                         p = line.split("[OUTPUT]", 1)[-1].strip()
                         if p:
                             output_files.append(p)
-                output_files = list(dict.fromkeys(output_files))  # 去重保序
+                output_files = list(dict.fromkeys(output_files))
         except Exception as e:
             summary = f"无法读取日志汇总: {e}"
 
-        if summary:
-            self._set_status(f"{date_str} 完成: {summary}", "ok")
-            self._append_log(f"\n完成: {summary}\n")
-            messagebox.showinfo("运行完成", f"日期: {date_str}\n{summary}")
+        label, kind = run_outcome(rec, self._run_exit_codes.get(date_str))
+        msg_kind = {"ok": "success", "warn": "warning",
+                    "idle": "warning", "error": "error"}[kind]
+        title = {"ok": "运行完成", "warn": "运行有异常",
+                 "idle": "无输入", "error": "执行失败"}[kind]
+        self._set_status(f"{date_str} {label}", "warn" if kind == "idle" else kind)
+        app_msg(self.root, title,
+                f"日期: {date_str}\n结果: {label}\n{summary or '运行已结束,请查看日志。'}",
+                kind=msg_kind)
+        if kind == "ok":
             notify("ly-OA 识别完成", f"{date_str}\n{summary}", duration="long")
-        else:
-            self._set_status(f"{date_str} 运行结束", "warn")
-            self._append_log("\n运行结束\n")
-            messagebox.showinfo("运行完成", f"日期: {date_str}\n运行已结束，请查看日志或输出目录。")
-            notify("ly-OA 运行结束", f"{date_str} 运行已结束，请查看日志或输出目录。")
-
-        # 自动打开本次生成的 Excel 表格
+        elif kind == "error":
+            notify("ly-OA 执行失败", f"{date_str}\n{summary or '请查看运行日志'}", duration="long")
         opened = 0
-        for p in output_files:
-            try:
-                if Path(p).exists():
-                    os.startfile(p)
-                    opened += 1
-            except Exception:
-                pass
-        if opened:
-            self._set_status(f"已打开 {opened} 个生成的表格", "ok")
-
+        if cfg.auto_open_excel:
+            for p in output_files:
+                try:
+                    if Path(p).exists():
+                        os.startfile(p)
+                        opened += 1
+                except Exception:
+                    pass
+            if opened:
+                self._set_status(f"已打开 {opened} 个生成的表格", "ok")
         self._refresh_dashboard()
+        if getattr(self, "_run_rows", None):
+            self._render_run_list()
 
 
 def main() -> None:
     root = tk.Tk()
-    app = ConfigApp(root)
+    ConfigApp(root)
     root.mainloop()
 
 

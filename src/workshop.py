@@ -33,6 +33,10 @@ class WorkshopProfile:
         self.boundaries: list[str] = data.get("boundaries", [])
         self.number_format: str = data.get("number_format", "xmg")
         self.date_field: str = data.get("date_field", "编号")
+        # 六车间新版过磅单:时间行字小,需降低 RapidOCR 检测阈值;
+        # 且版式与全局 template.json 的 ROI 不符,禁用模板裁剪兜底。
+        self.ocr_box_thresh: float = float(data.get("ocr_box_thresh", 0.5))
+        self.use_template_fallback: bool = bool(data.get("use_template_fallback", True))
 
     def labels(self) -> tuple[str, ...]:
         return tuple(self.aliases.keys())

@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('config.ini', '.'), ('template.json', '.'), ('使用说明.txt', '.'), ('参考模板', '参考模板'), ('workshops', 'workshops')]
+datas = [('config.ini', '.'), ('template.json', '.'), ('使用说明.txt', '.'), ('参考模板', '参考模板'), ('workshops', 'workshops'), ('src/assets/icons', 'assets/icons')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('rapidocr_onnxruntime')
