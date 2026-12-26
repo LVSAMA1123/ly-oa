@@ -34,6 +34,26 @@ DEFAULT_TASK_TIME = "08:30"
 
 IMG_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
+# 目录名日期解析:与 src/main.py 的 _find_date_dirs 保持一致(轻量副本,避免 GUI 导入 OCR 重依赖)
+_DATE_DIR_PATTERNS = [
+    re.compile(r"^(\d{4})年0?(\d{1,2})月0?(\d{1,2})日$"),
+    re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})$"),
+    re.compile(r"^(\d{4})(\d{2})(\d{2})$"),
+]
+
+
+def _parse_dir_date(name: str) -> date | None:
+    """从目录名解析日期,支持 2026年8月12日 / 2026-08-12 / 2026.08.12 / 20260812."""
+    for pat in _DATE_DIR_PATTERNS:
+        m = pat.match(name)
+        if m:
+            try:
+                return date(int(m[1]), int(m[2]), int(m[3]))
+            except ValueError:
+                continue
+    return None
+
+
 # ------------------------------------------------------------------
 # 主题 Token(与设计稿一致)
 # ------------------------------------------------------------------
@@ -1200,7 +1220,7 @@ class ConfigApp:
         # KPI 行
         kpi_row = tk.Frame(wrap, bg=T.BG)
         kpi_row.pack(fill="x", pady=(8, 18))
-        self.kpi_wait = kpi_card(kpi_row, "待识别照片", "—", "个", "检查未生成 Excel 的文件夹",
+        self.kpi_wait = kpi_card(kpi_row, "待识别照片", "—", "张", "检查上一天文件夹的未识别照片",
                                  "kpi_wait", T.PRIMARY_LT, T.PRIMARY)
         self.kpi_ok = kpi_card(kpi_row, "上次成功识别", "—", "份", "—",
                                "check_circle", T.SUCCESS_LT, T.SUCCESS)
@@ -1308,26 +1328,85 @@ class ConfigApp:
                           font=T.F_TINY, fill=T.MUTED)
         c.create_line(20, base_y, w - 20, base_y, fill=T.BORDER)
 
+    @staticmethod
+    def _daily_data_rows(day_dir: Path) -> int:
+        """日报 xlsx 里已写入的照片行数(第 3 行到"合计"行之间、A 列为序号的行).
+
+        程序每次跑某天都会重建日报,每张照片写一行(识别失败也写空行),
+        所以行数 = 上次识别时的照片数。人工补录/清除超链接不影响行数。
+        """
+        try:
+            from openpyxl import load_workbook
+        except ImportError:
+            return 0
+        xlsx_files = [f for f in sorted(day_dir.glob("*.xlsx"))
+                      if not f.name.startswith("~$")]
+        if not xlsx_files:
+            return 0
+        best = 0
+        for x in xlsx_files:
+            try:
+                wb = load_workbook(x, read_only=True, data_only=True)
+                ws = wb.active
+                total_row = None
+                rows = 0
+                for r, row in enumerate(ws.iter_rows(min_row=3, max_col=1,
+                                                     values_only=True), start=3):
+                    v = row[0] if row else None
+                    if isinstance(v, str) and "合计" in v:
+                        total_row = r
+                        break
+                    if isinstance(v, (int, float)) or (
+                            isinstance(v, str) and v.strip().isdigit()):
+                        rows += 1
+                # 没有"合计"行时,读到的都是数据行
+                if total_row is not None and rows > total_row - 3:
+                    rows = total_row - 3
+                best = max(best, rows)
+                wb.close()
+            except Exception:
+                continue
+        return best
+
+    def _pending_yesterday(self) -> tuple[int, str]:
+        """检查上一天文件夹中"有照片但还没进日报"的张数.
+
+        只检查 config.ini 的 input_roots 下、目录名能解析成昨天日期的文件夹;
+        判定:照片数 - 日报数据行数,差值为尚未识别的照片(日报不存在则全部算待识别)。
+        """
+        target = date.today() - timedelta(days=1)
+        pending = 0
+        checked: list[str] = []
+        missing: list[str] = []
+        for root in self._input_roots():
+            if not root.exists():
+                missing.append(root.name)
+                continue
+            day_dirs = [d for d in sorted(root.iterdir())
+                        if d.is_dir() and _parse_dir_date(d.name) == target]
+            if not day_dirs:
+                missing.append(root.name)
+                continue
+            for d in day_dirs:
+                photos = [f for f in d.iterdir()
+                          if f.is_file() and f.suffix.lower() in IMG_SUFFIXES]
+                if not photos:
+                    continue
+                pending += max(0, len(photos) - self._daily_data_rows(d))
+                checked.append(root.name)
+        label = f"{target.month}/{target.day} 上一天文件夹"
+        if not checked:
+            return 0, f"{label} · 未找到 {'/'.join(missing) or '日期文件夹'}"
+        return pending, f"{label} · {'/'.join(checked)}"
+
     def _refresh_dashboard(self) -> None:
         runs = self._all_runs()
         roots = self._input_roots()
 
-        # 待生成日报:不扫描全部照片,只检查哪些日期文件夹尚未生成 Excel 日报
-        pending_dirs = 0
-        for root in roots:
-            if not root.exists():
-                continue
-            for sub in root.iterdir():
-                if not sub.is_dir():
-                    continue
-                has_xlsx = any(
-                    not f.name.startswith("~$") and f.suffix.lower() == ".xlsx"
-                    for f in sub.iterdir()
-                )
-                if not has_xlsx:
-                    pending_dirs += 1
-        self._set_kpi(self.kpi_wait, str(pending_dirs))
-        self._set_kpi_trend(self.kpi_wait, "未生成 Excel 日报的文件夹")
+        # 待识别照片:只检查上一天(今天-1)各车间的日期文件夹
+        pending, trend = self._pending_yesterday()
+        self._set_kpi(self.kpi_wait, str(pending))
+        self._set_kpi_trend(self.kpi_wait, trend)
 
         # 上次运行
         if runs:
