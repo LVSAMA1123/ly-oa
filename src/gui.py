@@ -1455,7 +1455,7 @@ class ConfigApp:
         self._pages["photos"] = p
         wrap = tk.Frame(p, bg=T.BG)
         wrap.pack(fill="both", expand=True, padx=32, pady=24)
-        page_header(wrap, "", "OCR 识别照片画面内日期,自动修正文件名并归入对应日期文件夹")
+        page_header(wrap, "", "只整理根目录下散放的照片:识别画面日期,修正文件名并归入对应日期文件夹")
 
         # 顶部工具条:只保留选择文件夹与按日期整理
         bar = tk.Frame(wrap, bg=T.BG)
@@ -1570,13 +1570,8 @@ class ConfigApp:
                 pass
         if roots:
             first = self.dir_tree.get_children()[0]
-            days = self.dir_tree.get_children(first)
-            if days:
-                self.dir_tree.selection_set(days[0])
-                self._on_dir_selected()
-            else:
-                self.dir_tree.selection_set(first)
-                self._on_dir_selected()
+            self.dir_tree.selection_set(first)
+            self._on_dir_selected()
         else:
             self._current_dir = None
             self._photo_files = []
@@ -1594,19 +1589,11 @@ class ConfigApp:
         path = Path(vals[0])
         kind = vals[1]
         if kind == "root":
-            # 点击自选根文件夹:汇总根目录及其直接子文件夹中的照片
+            # 点击自选根文件夹:只显示根目录下直接散放的照片
             self._current_dir = path
-            files = []
-            if path.exists():
-                try:
-                    files.extend(f for f in path.iterdir()
-                                 if f.is_file() and f.suffix.lower() in IMG_SUFFIXES)
-                    for sub in path.iterdir():
-                        if sub.is_dir():
-                            files.extend(f for f in sub.iterdir()
-                                         if f.is_file() and f.suffix.lower() in IMG_SUFFIXES)
-                except OSError:
-                    pass
+            files = ([f for f in path.iterdir()
+                      if f.is_file() and f.suffix.lower() in IMG_SUFFIXES]
+                     if path.exists() else [])
             self._load_photos(sorted(files))
         else:
             self._current_dir = path
@@ -1771,7 +1758,7 @@ class ConfigApp:
         return p.parent if p.parent in roots else None
 
     def _photo_organize_by_date(self) -> None:
-        """按照片画面日期归档:后台线程执行,不阻塞界面;默认只处理当前目录散放照片."""
+        """按照片画面日期归档:只扫描自选根目录下直接散放的照片,不递归子文件夹."""
         if getattr(self, "_photo_busy", False):
             self._photo_cancel.set()
             self._set_status("正在取消照片整理...", "info")
@@ -1781,32 +1768,17 @@ class ConfigApp:
         if not root or not root.exists():
             app_msg(self.root, "提示", "请先点击「＋ 选择文件夹」选择要整理的根目录")
             return
-        sel = self.dir_tree.selection()
-        vals = self.dir_tree.item(sel[0], "values") if sel else []
-        target = Path(vals[0]) if len(vals) >= 2 else root
         try:
-            # 选日期文件夹 -> 处理该文件夹全部照片
-            # 选根目录 -> 散放照片 + 文件名/文件夹日期不一致的可疑照片(跳过已一致的,避免全量重复 OCR)
-            if target == root and root in self._photo_dirs():
-                photos = []
-                for f in sorted(root.rglob("*")):
-                    if not f.is_file() or f.suffix.lower() not in IMG_SUFFIXES:
-                        continue
-                    rel = f.relative_to(root)
-                    if any(part.startswith("_") for part in rel.parts[:-1]):
-                        continue
-                    if len(rel.parts) == 1 or self._photo_mismatch_by_name(f):
-                        photos.append(f)
-            else:
-                photos = sorted(f for f in target.iterdir()
-                                if f.is_file() and f.suffix.lower() in IMG_SUFFIXES)
+            # 只看根目录这一层的图片文件;已归档到日期子文件夹的照片一律不碰
+            photos = sorted(f for f in root.iterdir()
+                            if f.is_file() and f.suffix.lower() in IMG_SUFFIXES)
         except OSError as e:
             app_msg(self.root, "错误", f"无法读取目录: {e}", kind="error")
             return
         if not photos:
             hint = ("根目录下没有散放照片,无需整理。\n\n"
-                    "把新照片直接放进根目录后再点「按日期整理」;\n"
-                    "若要核对/修正某一天已归档的照片,请先在左侧点选该日期文件夹。")
+                    "把新照片直接放进根目录后再点「按日期整理」即可;\n"
+                    "已归档到日期子文件夹的照片不会被扫描或改动。")
             app_msg(self.root, "提示", hint)
             return
 
@@ -1865,7 +1837,7 @@ class ConfigApp:
         title = "照片整理已取消" if cancelled else "照片整理完成"
         lines = [f"根目录: {root}",
                  "日期来源: 照片画面内的收料单日期(不采信文件名/EXIF)",
-                 f"本次复核 {total} 张 | 已整理归位 {len(changed)} 张 | 本来就正确 {ok} 张"
+                 f"本次扫描根目录散放照片 {total} 张 | 已整理归位 {len(changed)} 张 | 本来就正确 {ok} 张"
                  f" | 画面日期未识别 {len(unknown)} 张 | 失败 {len(failed)} 张"]
         if cancelled:
             lines.insert(0, "已手动取消,已完成的部分已生效。")
@@ -1914,26 +1886,6 @@ class ConfigApp:
                 rep = f"{d.year:04d}{d.month:02d}{d.day:02d}"
             return name[:m.start()] + rep + name[m.end():]
         return f"{d.year:04d}{d.month:02d}{d.day:02d}_{name}"
-
-    @classmethod
-    def _date_from_name(cls, text: str) -> date | None:
-        """仅用于预筛可疑照片,不作为归档日期依据."""
-        for pat in cls._NAME_DATE_PATTERNS:
-            for m in pat.finditer(text or ""):
-                try:
-                    d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-                    if 2000 <= d.year <= 2100:
-                        return d
-                except ValueError:
-                    continue
-        return None
-
-    @classmethod
-    def _photo_mismatch_by_name(cls, path: Path) -> bool:
-        """文件名日期与所在文件夹日期不一致(或缺失)时,才需要 OCR 复核."""
-        nd = cls._date_from_name(path.name)
-        dd = cls._date_from_name(path.parent.name)
-        return nd is None or dd is None or nd != dd
 
     # ==============================================================
     # 页面 3:运行日志
