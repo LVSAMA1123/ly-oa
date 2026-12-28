@@ -1455,7 +1455,7 @@ class ConfigApp:
         self._pages["photos"] = p
         wrap = tk.Frame(p, bg=T.BG)
         wrap.pack(fill="both", expand=True, padx=32, pady=24)
-        page_header(wrap, "", "只整理根目录下散放的照片:识别画面日期,修正文件名并归入对应日期文件夹")
+        page_header(wrap, "", "只整理根目录下散放的照片:识别画面日期归档;一张图含多个日期时每个日期文件夹各放一份")
 
         # 顶部工具条:只保留选择文件夹与按日期整理
         bar = tk.Frame(wrap, bg=T.BG)
@@ -1652,10 +1652,14 @@ class ConfigApp:
                           font=T.F_TINY, fill=T.TEXT)
 
     # ------------------------------------------------------------------
-    # 照片按日期归档:OCR 识别照片画面内的业务日期 -> 建日期文件夹 -> 移入对应照片
+    # 照片按日期归档:OCR 识别画面内的业务日期 -> 建日期文件夹 -> 移入/复制对应照片
+    # 一张汇总表截图可能跨多个日期,每个日期文件夹各放一份(主日期移动,其余复制)
     # ------------------------------------------------------------------
-    _photo_date_cache: dict[tuple, date | None] = {}
+    _photo_date_cache: dict[tuple, list[date]] = {}
     _photo_cache_lock = threading.Lock()
+    _PH_MIN_VOTES = 3        # 主日期最低票数
+    _PH_MIN_RATIO = 0.25    # 次要日期至少为主日期票数的 1/4,避免噪声当天
+    _PH_MAX_DATES = 3        # 一张图最多归入几个日期文件夹
 
     # 汇总表截图里的日期写法:12.22 / 12. 22 / 12月22日 / 2026年12月22日 / 20261222
     _PH_DOT = re.compile(r"(?<!\d)(\d{1,2})\s*[.、/\-]\s*(\d{1,2})(?!\d)")
@@ -1664,11 +1668,12 @@ class ConfigApp:
     _PH_FILE_YEAR = re.compile(r"(20\d{2})\d{4}")
 
     @classmethod
-    def _vote_photo_date(cls, texts: list[str], default_year: int) -> date | None:
-        """从整图 OCR 文本里找日报表格日期,多行投票取主日期.
+    def _vote_photo_dates(cls, texts: list[str], default_year: int) -> list[tuple[date, int]]:
+        """从整图 OCR 文本里找日报表格日期,多行投票,可返回多个日期.
 
-        一张截图是一张日报表,每行都有「月.日」;少数票一律不采纳,
+        一张截图是一张日报表,每行都有「月.日」;票数不足的一律不采纳,
         避免把重量(25.36)、时间(8:05)之类数字误当成日期。
+        返回 [(日期, 票数)],按票数降序,首项是主日期。
         """
         votes: dict[tuple[int, int, int], int] = {}
 
@@ -1684,34 +1689,41 @@ class ConfigApp:
             for p in cls._PH_DOT.finditer(t):
                 add(default_year, int(p[1]), int(p[2]))
         if not votes:
-            return None
-        (y, m, d), n = max(votes.items(), key=lambda kv: kv[1])
-        if n < 3:
-            return None
-        try:
-            return date(y, m, d)
-        except ValueError:
-            return None
+            return []
+        ranked = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))
+        top_n = ranked[0][1]
+        if top_n < cls._PH_MIN_VOTES:
+            return []
+        floor = max(cls._PH_MIN_VOTES, top_n * cls._PH_MIN_RATIO)
+        out: list[tuple[date, int]] = []
+        for (y, m, d), n in ranked[:cls._PH_MAX_DATES]:
+            if n < floor:
+                continue
+            try:
+                out.append((date(y, m, d), n))
+            except ValueError:
+                continue
+        return out
 
     @classmethod
-    def _photo_date_from_content(cls, path: Path) -> date | None:
-        """按画面内容识别日报表格日期:整图 OCR + 多行日期投票.
+    def _photo_dates_from_content(cls, path: Path) -> list[date]:
+        """按画面内容识别日报表格日期:整图 OCR + 多行日期投票,可返回多个日期.
 
         这些照片是日报汇总表截图,不是单张收料单,不能套用收料单版式的
         「装车日期」(那样只会得到"日期按今天"兜底或编号里的乱值)。
         结果按 路径+修改时间+大小 缓存,避免重复点整理时反复跑 OCR。
         """
         if not _HAS_PIL:
-            return None
+            return []
         try:
             st = path.stat()
             key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
         except OSError:
-            return None
+            return []
         with cls._photo_cache_lock:
             if key in cls._photo_date_cache:
                 return cls._photo_date_cache[key]
-        result = None
+        result: list[date] = []
         try:
             from .image_io import imread
             from .ocr import get_engine
@@ -1725,12 +1737,18 @@ class ConfigApp:
                          if str(r[1]).strip()]
                 m = cls._PH_FILE_YEAR.search(path.name)
                 year = int(m[1]) if m else date.today().year
-                result = cls._vote_photo_date(texts, year)
+                result = [d for d, _ in cls._vote_photo_dates(texts, year)]
         except Exception:
-            result = None
+            result = []
         with cls._photo_cache_lock:
             cls._photo_date_cache[key] = result
         return result
+
+    @classmethod
+    def _photo_date_from_content(cls, path: Path) -> date | None:
+        """兼容入口:只取画面主日期."""
+        dates = cls._photo_dates_from_content(path)
+        return dates[0] if dates else None
 
     def _organize_root(self) -> Path | None:
         """取当前选中的自选根文件夹(选中子目录时自动回到所属根目录)."""
@@ -1782,46 +1800,71 @@ class ConfigApp:
         threading.Thread(target=self._photo_organize_worker,
                          args=(root, photos), daemon=True).start()
 
+    @staticmethod
+    def _free_name(dst: Path) -> Path:
+        """目标同名时改用 _1/_2 ... 后缀,不覆盖已有文件."""
+        if not dst.exists():
+            return dst
+        stem, suffix = dst.stem, dst.suffix
+        n = 1
+        while (dst.parent / f"{stem}_{n}{suffix}").exists():
+            n += 1
+        return dst.parent / f"{stem}_{n}{suffix}"
+
+    @classmethod
+    def _photo_targets(cls, root: Path, f: Path, dates: list[date]) -> list[Path]:
+        """按日期生成目标路径:日期文件夹 + 文件名日期段同步改成该文件夹日期.
+
+        首项是票数最高的主日期(移动原件),其余为次要日期(复制副本)。
+        """
+        return [root / f"{d.year}年{d.month}月{d.day}日" / cls._name_with_date(f.name, d)
+                for d in dates]
+
     def _photo_organize_worker(self, root: Path, photos: list[Path]) -> None:
         cancel = self._photo_cancel
-        changed, ok, unknown, failed = [], 0, [], []
+        changed, copies, ok, unknown, failed = [], [], 0, [], []
         total = len(photos)
         for i, f in enumerate(photos, 1):
             if cancel.is_set():
                 break
             self.root.after(0, lambda idx=i, name=f.name: self._photo_organize_progress(idx, total, name))
-            d = self._photo_date_from_content(f)
-            if d is None:
+            dates = self._photo_dates_from_content(f)
+            if not dates:
                 unknown.append(str(f.relative_to(root)))
                 continue
-            day_dir = root / f"{d.year}年{d.month}月{d.day}日"
-            new_name = self._name_with_date(f.name, d)
-            expected = day_dir / new_name
-            if f == expected:
+            targets = self._photo_targets(root, f, dates)
+            # 先复制到次要日期文件夹,再移动主日期,避免源文件已不存在
+            for dst in targets[1:]:
+                try:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists() and dst.stat().st_size == f.stat().st_size:
+                        continue  # 已有一份相同照片,幂等跳过
+                    real = self._free_name(dst)
+                    shutil.copy2(str(f), str(real))
+                    copies.append(f"{f.relative_to(root)}  ⇒  {real.relative_to(root)}")
+                except OSError as e:
+                    failed.append(f"{f.relative_to(root)} (副本): {e}")
+            main = targets[0]
+            if f == main:
                 ok += 1
                 continue
             try:
-                day_dir.mkdir(parents=True, exist_ok=True)
-                dst = expected
-                if dst.exists() and dst != f:
-                    stem, suffix = expected.stem, expected.suffix
-                    n = 1
-                    while (day_dir / f"{stem}_{n}{suffix}").exists():
-                        n += 1
-                    dst = day_dir / f"{stem}_{n}{suffix}"
+                main.parent.mkdir(parents=True, exist_ok=True)
+                dst = self._free_name(main)
                 shutil.move(str(f), str(dst))
                 changed.append(f"{f.relative_to(root)}  →  {dst.relative_to(root)}")
             except OSError as e:
                 failed.append(f"{f.relative_to(root)}: {e}")
         self.root.after(0, lambda: self._photo_organize_done(
-            root, total, changed, ok, unknown, failed, cancel.is_set()))
+            root, total, changed, copies, ok, unknown, failed, cancel.is_set()))
 
     def _photo_organize_progress(self, idx: int, total: int, name: str) -> None:
         self._set_status(f"正在识别 {idx} / {total} 张 · {name}", "info")
         self.photo_info.config(text=f"正在识别 {idx} / {total} 张")
 
-    def _photo_organize_done(self, root: Path, total: int, changed: list[str], ok: int,
-                             unknown: list[str], failed: list[str], cancelled: bool) -> None:
+    def _photo_organize_done(self, root: Path, total: int, changed: list[str],
+                             copies: list[str], ok: int, unknown: list[str],
+                             failed: list[str], cancelled: bool) -> None:
         self._photo_busy = False
         self.photo_organize_btn.set_text("按日期整理")
         self.photo_organize_btn.set_style(bg=T.PRIMARY, fg="#FFFFFF",
@@ -1829,8 +1872,9 @@ class ConfigApp:
         title = "照片整理已取消" if cancelled else "照片整理完成"
         lines = [f"根目录: {root}",
                  "日期来源: 画面内日报表格日期(整图 OCR 多行投票,不采信文件名/EXIF)",
-                 f"本次扫描根目录散放照片 {total} 张 | 已整理归位 {len(changed)} 张 | 本来就正确 {ok} 张"
-                 f" | 画面日期未识别 {len(unknown)} 张 | 失败 {len(failed)} 张"]
+                 "一张图含多个日期时,主日期移入原件,其余日期各复制一份(文件名日期同步修正)",
+                 f"本次扫描根目录散放照片 {total} 张 | 已整理归位 {len(changed)} 张 | 多日期副本 {len(copies)} 份"
+                 f" | 本来就正确 {ok} 张 | 画面日期未识别 {len(unknown)} 张 | 失败 {len(failed)} 张"]
         if cancelled:
             lines.insert(0, "已手动取消,已完成的部分已生效。")
         if changed:
@@ -1839,6 +1883,12 @@ class ConfigApp:
             lines.extend("  " + item for item in changed[:40])
             if len(changed) > 40:
                 lines.append(f"  …其余 {len(changed) - 40} 张")
+        if copies:
+            lines.append("")
+            lines.append("【多日期副本】同一张图 ⇒ 另一个日期文件夹也放一份")
+            lines.extend("  " + item for item in copies[:40])
+            if len(copies) > 40:
+                lines.append(f"  …其余 {len(copies) - 40} 份")
         if unknown:
             lines.append("")
             lines.append("【画面日期未识别,未改动】" + "、".join(unknown[:15])
@@ -1848,7 +1898,7 @@ class ConfigApp:
             lines.append("【移动失败】" + "\n  ".join(failed[:15]))
         dlg = AppDialog(self.root, title,
                         kind="warning" if (failed or cancelled) else "success", width=660)
-        dlg.set_subtitle("按画面内日报日期修正文件名并归入对应日期文件夹")
+        dlg.set_subtitle("按画面内日报日期修正文件名并归入对应日期文件夹(多日期各放一份)")
         dlg.add_scroll_text("\n".join(lines), height=14)
         dlg.add_button("关闭", dlg.close, primary=True, width=88)
         dlg.show()
