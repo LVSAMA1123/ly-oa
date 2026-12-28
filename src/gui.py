@@ -1455,15 +1455,18 @@ class ConfigApp:
         self._pages["photos"] = p
         wrap = tk.Frame(p, bg=T.BG)
         wrap.pack(fill="both", expand=True, padx=32, pady=24)
-        page_header(wrap, "", "只整理根目录下散放的照片:识别画面日期归档;一张图含多个日期时每个日期文件夹各放一份")
+        page_header(wrap, "", "按日期整理根目录散放照片;核对日期检查已归档文件夹,不对应的照片自动归位")
 
-        # 顶部工具条:只保留选择文件夹与按日期整理
+        # 顶部工具条:选择文件夹 / 按日期整理 / 核对日期
         bar = tk.Frame(wrap, bg=T.BG)
         bar.pack(fill="x", pady=(8, 12))
         self._rbtn(bar, "＋ 选择文件夹", self._choose_photo_dir, "ghost", width=124, height=32).pack(side="left", padx=(0, 8))
         self.photo_organize_btn = self._rbtn(bar, "按日期整理", self._photo_organize_by_date,
                                              "primary", width=118, height=32)
         self.photo_organize_btn.pack(side="left", padx=(0, 6))
+        self.photo_check_btn = self._rbtn(bar, "核对日期", self._photo_check_dates,
+                                          "ghost", width=104, height=32)
+        self.photo_check_btn.pack(side="left", padx=(0, 6))
         self.photo_info = tk.Label(bar, text="", font=T.F_LABEL, fg=T.MUTED, bg=T.BG)
         self.photo_info.pack(side="right")
 
@@ -1771,8 +1774,7 @@ class ConfigApp:
         """按照片画面日期归档:只扫描自选根目录下直接散放的照片,不递归子文件夹."""
         if getattr(self, "_photo_busy", False):
             self._photo_cancel.set()
-            self._set_status("正在取消照片整理...", "info")
-            self.photo_organize_btn.set_text("取消中...")
+            self._set_status("正在取消当前任务...", "info")
             return
         root = self._organize_root()
         if not root or not root.exists():
@@ -1903,6 +1905,177 @@ class ConfigApp:
         dlg.add_button("关闭", dlg.close, primary=True, width=88)
         dlg.show()
         self._set_status(f"照片整理{'已取消' if cancelled else '完成'}: 已归位 {len(changed)} 张",
+                         "warn" if (failed or cancelled) else "ok")
+        self._refresh_photos()
+
+    # ------------------------------------------------------------------
+    # 核对日期:检查已归档日期文件夹里的照片与文件夹日期是否对应
+    # 「按日期整理」负责根目录散放照片,两者互不干扰
+    # ------------------------------------------------------------------
+    def _photo_check_dates(self) -> None:
+        """检查日期文件夹里的照片:选中某日期文件夹则只核对该文件夹,选根目录则核对全部."""
+        if getattr(self, "_photo_busy", False):
+            self._photo_cancel.set()
+            self._set_status("正在取消当前任务...", "info")
+            return
+        root = self._organize_root()
+        if not root or not root.exists():
+            app_msg(self.root, "提示", "请先点击「＋ 选择文件夹」选择要整理的根目录")
+            return
+        sel = self.dir_tree.selection()
+        vals = self.dir_tree.item(sel[0], "values") if sel else []
+        kind = vals[1] if len(vals) >= 2 else "root"
+        try:
+            if kind == "day":
+                cand = [Path(vals[0])]
+            else:
+                cand = sorted(d for d in root.iterdir()
+                              if d.is_dir() and not d.name.startswith("_"))
+            day_dirs = [d for d in cand if _parse_dir_date(d.name) is not None]
+            photos: list[Path] = []
+            for d in day_dirs:
+                photos.extend(sorted(f for f in d.iterdir()
+                                     if f.is_file() and f.suffix.lower() in IMG_SUFFIXES))
+        except OSError as e:
+            app_msg(self.root, "错误", f"无法读取目录: {e}", kind="error")
+            return
+        if not photos:
+            app_msg(self.root, "提示",
+                    "所选范围内没有已归档照片。\n\n根目录散放的照片请点「按日期整理」。")
+            return
+        self._photo_busy = True
+        self._photo_cancel = threading.Event()
+        self.photo_check_btn.set_text("取消核对")
+        self.photo_check_btn.set_style(bg=T.DANGER, fg="#FFFFFF",
+                                       hover_bg=T.DANGER, outline=T.DANGER)
+        self._set_status(f"正在核对 0 / {len(photos)} 张照片...", "info")
+        threading.Thread(target=self._photo_check_worker,
+                         args=(root, photos, len(day_dirs)), daemon=True).start()
+
+    def _photo_check_worker(self, root: Path, photos: list[Path], dir_count: int) -> None:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from itertools import islice
+
+        cancel = self._photo_cancel
+        total = len(photos)
+        # 先预热 OCR 引擎,避免多线程同时首次初始化会话
+        try:
+            from .ocr import get_engine
+            get_engine()
+        except Exception:
+            pass
+        # 阶段1:并行 OCR(与 main.py 一样共享 get_engine),分批提交以便及时取消
+        dates_map: dict[Path, list[date]] = {}
+        nw = max(1, min(8, os.cpu_count() or 4))
+        done = 0
+        it = iter(photos)
+        with ThreadPoolExecutor(max_workers=nw) as ex:
+            batch = list(islice(it, nw * 2))
+            while batch and not cancel.is_set():
+                futs = {ex.submit(self._photo_dates_from_content, f): f for f in batch}
+                for fut in as_completed(futs):
+                    f = futs[fut]
+                    try:
+                        dates_map[f] = fut.result()
+                    except Exception:
+                        dates_map[f] = []
+                    done += 1
+                    self.root.after(0, lambda idx=done, name=f.name:
+                                    self._photo_check_progress(idx, total, name))
+                batch = list(islice(it, nw * 2))
+        # 阶段2:串行归位,避免并发移动互相影响
+        moved, copies, ok, unknown, failed, skipped = [], [], 0, [], [], []
+        for f in photos:
+            if cancel.is_set():
+                break
+            dates = dates_map.get(f, [])
+            if not dates:
+                unknown.append(str(f.relative_to(root)))
+                continue
+            cur = _parse_dir_date(f.parent.name)
+            if cur in dates:
+                ok += 1  # 文件夹日期在画面日期集合内(含一图多日期副本)即视为对应
+                continue
+            targets = self._photo_targets(root, f, dates)
+            # 先补齐次要日期副本,再移动主日期,避免源文件已不存在
+            for dst in targets[1:]:
+                try:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists() and dst.stat().st_size == f.stat().st_size:
+                        continue
+                    real = self._free_name(dst)
+                    shutil.copy2(str(f), str(real))
+                    copies.append(f"{f.relative_to(root)}  ⇒  {real.relative_to(root)}")
+                except OSError as e:
+                    failed.append(f"{f.relative_to(root)} (副本): {e}")
+            main = targets[0]
+            if main.exists() and main.stat().st_size == f.stat().st_size:
+                skipped.append(f"{f.relative_to(root)}  (目标已有相同文件 {main.relative_to(root)})")
+                continue
+            try:
+                main.parent.mkdir(parents=True, exist_ok=True)
+                dst = self._free_name(main)
+                shutil.move(str(f), str(dst))
+                moved.append(f"{f.relative_to(root)}  →  {dst.relative_to(root)}")
+            except OSError as e:
+                failed.append(f"{f.relative_to(root)}: {e}")
+        self.root.after(0, lambda: self._photo_check_done(
+            root, total, dir_count, moved, copies, ok, unknown, failed, skipped,
+            cancel.is_set()))
+
+    def _photo_check_progress(self, idx: int, total: int, name: str) -> None:
+        self._set_status(f"正在核对 {idx} / {total} 张 · {name}", "info")
+        self.photo_info.config(text=f"正在核对 {idx} / {total} 张")
+
+    def _photo_check_done(self, root: Path, total: int, dir_count: int,
+                          moved: list[str], copies: list[str], ok: int,
+                          unknown: list[str], failed: list[str], skipped: list[str],
+                          cancelled: bool) -> None:
+        self._photo_busy = False
+        self.photo_check_btn.set_text("核对日期")
+        self.photo_check_btn.set_style(bg="#EEF2F7", fg=T.TEXT2,
+                                       hover_bg="#D9E2EE", outline="#CCD5E0")
+        title = "照片核对已取消" if cancelled else "照片核对完成"
+        lines = [f"根目录: {root}",
+                 f"检查范围: {dir_count} 个日期文件夹里的 {total} 张已归档照片(不含根目录散放照片)",
+                 "判定: 文件夹日期在画面 OCR 投票日期集合内即视为对应(兼容一图多日期各放一份)",
+                 "不对应时按票数最高的主日期移入原件,其余日期各复制一份(文件名日期同步修正)",
+                 f"错放已归位 {len(moved)} 张 | 多日期副本 {len(copies)} 份 | 本来就对应 {ok} 张"
+                 f" | 画面日期未识别 {len(unknown)} 张 | 目标已有相同文件 {len(skipped)} 张"
+                 f" | 失败 {len(failed)} 张"]
+        if cancelled:
+            lines.insert(0, "已手动取消,已完成的部分已生效。")
+        if moved:
+            lines.append("")
+            lines.append("【错放已归位】原位置 → 新位置(相对根目录)")
+            lines.extend("  " + x for x in moved[:40])
+            if len(moved) > 40:
+                lines.append(f"  …其余 {len(moved) - 40} 张")
+        if copies:
+            lines.append("")
+            lines.append("【多日期副本】同一张图 ⇒ 另一个日期文件夹也放一份")
+            lines.extend("  " + x for x in copies[:40])
+            if len(copies) > 40:
+                lines.append(f"  …其余 {len(copies) - 40} 份")
+        if unknown:
+            lines.append("")
+            lines.append("【画面日期未识别,未改动】" + "、".join(unknown[:15])
+                         + ("…" if len(unknown) > 15 else ""))
+        if skipped:
+            lines.append("")
+            lines.append("【目标已有相同文件,未改动】")
+            lines.extend("  " + x for x in skipped[:40])
+        if failed:
+            lines.append("")
+            lines.append("【失败】")
+            lines.extend("  " + x for x in failed[:40])
+        dlg = AppDialog(self.root, title,
+                        kind="warning" if (failed or cancelled) else "success", width=700)
+        dlg.set_subtitle("按画面内日报日期核对已归档文件夹,不对应的照片自动归位")
+        dlg.add_scroll_text("\n".join(lines), height=14)
+        dlg.add_button("关闭", dlg.close, primary=True, width=88)
+        dlg.show()
+        self._set_status(f"照片核对{'已取消' if cancelled else '完成'}: 已归位 {len(moved)} 张",
                          "warn" if (failed or cancelled) else "ok")
         self._refresh_photos()
 
