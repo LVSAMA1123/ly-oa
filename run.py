@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from src.config import Config, base_dir, ensure_resources
-from src.log import log_run
+from src.log import append_crash_log, log_run, short_traceback
 
 
 CLI_HELP_TEXT = (
@@ -41,18 +41,19 @@ def _show_help_window() -> int:
         root.destroy()
     except Exception:
         # 如果连 tk 都起不来，尽力写到 errors.log
-        err = base_dir() / "errors.log"
-        with err.open("a", encoding="utf-8") as f:
-            f.write(f"\n===== {datetime.now().isoformat(timespec='seconds')} =====\n")
-            f.write(CLI_HELP_TEXT)
+        append_crash_log(
+            base_dir() / "errors.log",
+            f"\n===== {datetime.now().isoformat(timespec='seconds')} =====\n{CLI_HELP_TEXT}\n")
     return 0
 
 
 def _crash_log() -> None:
-    err = base_dir() / "errors.log"
-    with err.open("a", encoding="utf-8") as f:
-        f.write(f"\n===== {datetime.now().isoformat(timespec='seconds')} =====\n")
-        f.write(traceback.format_exc())
+    """写精简崩溃摘要(限行 + 路径脱敏 + 文件轮转),防止 errors.log 膨胀与路径泄漏。"""
+    base = base_dir()
+    summary = short_traceback(traceback.format_exc(), base=base)
+    append_crash_log(
+        base / "errors.log",
+        f"\n===== {datetime.now().isoformat(timespec='seconds')} =====\n{summary}\n")
     try:  # config 本身可能也坏了,尽力而为
         log_run(Config.load().log_file, "unknown", "-", "-",
                 status="异常(见 errors.log)")

@@ -92,18 +92,22 @@ def rotate_image(img: np.ndarray, angle: int) -> np.ndarray:
     raise ValueError(f"不支持的角度: {angle}(只支持 0/90/180/270)")
 
 
+_MAX_UPSCALE = 3.0       # 小图最大放大倍数,防止极小图片放大数千倍撑爆内存
+_MAX_LONG_SIDE = 4096    # 归一化后最长边上限,防止极端长宽比图片 OOM
+
+
 def normalize_size(img: np.ndarray, short_side: int = 1200) -> np.ndarray:
     """把图像短边归一到 short_side,大幅降低 OCR 检测耗时.
 
     RapidOCR 检测模型默认把短边缩到 736;手机原图常为 3000~4000px,
     先在这里用 INTER_AREA 缩小,可以避免把数千万像素送进检测预处理(提速 2 倍以上)。
-    小图则适度放大,保证字高足够识别。
+    小图适度放大(≤3 倍),且归一后最长边不超过 4096px。
     """
     H, W = img.shape[:2]
     side = min(H, W)
     if side <= 0:
         return img
-    scale = short_side / side
+    scale = min(short_side / side, _MAX_UPSCALE, _MAX_LONG_SIDE / max(H, W))
     if abs(scale - 1.0) < 0.02:
         return img
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4

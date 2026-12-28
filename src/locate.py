@@ -57,7 +57,8 @@ def extract_fields(img: np.ndarray,
         return {}
     items = []
     for box, text, conf in result:
-        it = {"text": str(text), "conf": float(conf)}
+        txt = str(text)
+        it = {"text": txt, "norm": _norm(txt), "conf": float(conf)}
         it.update(_props(box))
         items.append(it)
 
@@ -73,10 +74,10 @@ def extract_fields(img: np.ndarray,
     for std_name, alias_list in labels.items():
         cands: list[dict] = []
         for alias in alias_list:
-            cands.extend(it for it in items if alias in _norm(it["text"]))
+            cands.extend(it for it in items if alias in it["norm"])
         if cands:
             def _residual_len(it: dict) -> int:
-                norm = _norm(it["text"])
+                norm = it["norm"]
                 return min(
                     len(norm.replace(a, ""))
                     for a in alias_list if a in norm
@@ -87,9 +88,9 @@ def extract_fields(img: np.ndarray,
     # 边界 label 只用于右边界,不输出
     boundary_items: dict[str, dict] = {}
     for boundary in boundaries:
-        cands = [it for it in items if boundary in _norm(it["text"])]
+        cands = [it for it in items if boundary in it["norm"]]
         if cands:
-            cands.sort(key=lambda it: (len(_norm(it["text"]).replace(boundary, "")), -it["conf"]))
+            cands.sort(key=lambda it: (len(it["norm"].replace(boundary, "")), -it["conf"]))
             boundary_items[boundary] = cands[0]
 
     all_labels = {**label_items, **boundary_items}

@@ -6,6 +6,7 @@ import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from itertools import combinations
 from typing import Sequence
 
 from openpyxl import load_workbook
@@ -20,6 +21,38 @@ from .validate import (
 
 _RED_FILL = PatternFill("solid", fgColor="FF0000")
 _YELLOW_FILL = PatternFill("solid", fgColor="FFFF00")
+
+
+_MISSING = object()
+
+
+def find_duplicate_rows(fields_all: Sequence[Sequence]) -> set[int]:
+    """找出「任意 3 个(含)以上字段同时非空且相等」的行下标。
+
+    5 个字段里 ≥3 个相同,必然命中 C(5,3)=10 种三字段组合之一。
+    对每种组合按三元组哈希分桶,同桶内即互为重复:
+    复杂度从两两比较的 O(n²) 降为 O(10·n),与暴力比较严格等价。
+    空值用哨兵占位而非剔除,保证字段位置不偏移。
+    """
+    normalized = [
+        tuple(_MISSING if v is None or str(v) == "" else v for v in row)
+        for row in fields_all
+    ]
+    dup_rows: set[int] = set()
+    n_fields = max((len(row) for row in normalized), default=0)
+    for combo in combinations(range(n_fields), 3):
+        buckets: dict[tuple, list[int]] = {}
+        for i, row in enumerate(normalized):
+            if len(row) <= max(combo):
+                continue
+            key = tuple(row[c] for c in combo)
+            if _MISSING in key:
+                continue
+            buckets.setdefault(key, []).append(i)
+        for idxs in buckets.values():
+            if len(idxs) > 1:
+                dup_rows.update(idxs)
+    return dup_rows
 
 
 def _dt_to_excel_time(dt: datetime) -> float:
@@ -135,22 +168,12 @@ def create_daily_xlsx(
                     cell.value = None
 
         # 重复检测:车牌/装车时间/皮重/毛重/净重 5 个字段中,任意 3 个(含)以上相同即视为重复,整行标红
-        def _dup_fields(rec: Record) -> tuple:
-            t = rec.装车日期.time() if rec.装车日期 else None
-            return (rec.车牌号, t, rec.皮重_吨, rec.毛重_吨, rec.净重_吨)
-
-        fields_all = [_dup_fields(rec) for rec in records]
-        dup_rows: set[int] = set()
-        # 两两比较,任一字段为 None/空的行不参与该字段比对,避免空记录误判
-        for i in range(len(fields_all)):
-            for j in range(i + 1, len(fields_all)):
-                same = sum(
-                    1 for a, b in zip(fields_all[i], fields_all[j])
-                    if a is not None and b is not None and str(a) != "" and a == b
-                )
-                if same >= 3:
-                    dup_rows.add(i)
-                    dup_rows.add(j)
+        fields_all = [(
+            rec.车牌号,
+            rec.装车日期.time() if rec.装车日期 else None,
+            rec.皮重_吨, rec.毛重_吨, rec.净重_吨,
+        ) for rec in records]
+        dup_rows = find_duplicate_rows(fields_all)
 
         # 写入新数据
         for i, (rec, yellows) in enumerate(zip(records, yellow_marks_per_row)):

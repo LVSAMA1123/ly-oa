@@ -23,9 +23,9 @@ from .config import Config
 from .excel_io import create_daily_xlsx, date_to_filename
 from .image_io import imread
 from .locate import extract_fields
-from .log import log_image, log_output, log_run
+from .log import log_error, log_image, log_output, log_run
 from .notify import notify
-from .ocr import recognize_cells
+from .ocr import recognize_cells, warmup_engines
 from .preprocess import preprocess_image, rotate_image
 from .template import crop_cells, load_template
 from .validate import (
@@ -107,12 +107,24 @@ def _good_enough(pr: ParseResult) -> bool:
     )
 
 
+_FATAL_OCR_KEYWORDS = ("onnx", "model", "dll", "rapidocr", "no module named", "cuda")
+
+
+def _is_fatal_ocr_error(exc: Exception) -> bool:
+    """依赖/模型缺失等环境级错误必须快速失败,避免逐张重试并写出全空日报。"""
+    if isinstance(exc, (ImportError, ModuleNotFoundError, FileNotFoundError)):
+        return True
+    msg = str(exc).lower()
+    return any(k in msg for k in _FATAL_OCR_KEYWORDS)
+
+
 def _try_orientation(base: np.ndarray, angle: int, cfg: Config,
                      template: dict, profile: WorkshopProfile,
                      target_date: date | None = None) -> ParseResult:
     """对已预处理(归一/去倾斜/增强)的基准图做指定角度识别。
 
-    OCR 崩溃时返回空结果,不影响其它方向。
+    单图 OCR 异常返回带警告的空结果,不影响其它方向;
+    依赖/模型缺失等环境级错误直接抛出,由入口记录崩溃摘要并停止批处理。
     """
     try:
         rot = rotate_image(base, angle)
@@ -131,7 +143,10 @@ def _try_orientation(base: np.ndarray, angle: int, cfg: Config,
                                cfg.default_driver_name, profile=profile,
                                target_date=target_date)
     except Exception as e:
-        return ParseResult(record=Record(), warnings=[f"{angle}度OCR异常: {e}"],
+        if _is_fatal_ocr_error(e):
+            raise
+        return ParseResult(record=Record(),
+                           warnings=[f"{angle}度OCR异常({type(e).__name__}): {e}"],
                            yellow_marks={})
 
 
@@ -368,6 +383,9 @@ def _run_batch(images: list[Path], target_date: date, cfg: Config,
                       "已写入空行,请点备注照片超链接核对")
             fail += 1
         else:
+            for w in pr.warnings:
+                if "OCR异常" in w:
+                    log_error(cfg.log_file, f"{img_path.name}: {w}")
             if pr.yellow_marks:
                 log_image(cfg.log_file, img_path.name, "YELLOW",
                           "字段需人工核对,请点备注照片超链接查看原图")
@@ -434,6 +452,9 @@ def main(argv: list[str] | None = None) -> int:
     # 按目标日期生成日志文件
     cfg.log_file = cfg.log_dir / f"ly-oa_{target_date:%Y%m%d}.log"
     cfg.log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    # 启动预热默认阈值会话,避免并行 OCR 首次调用竞态创建多个 ONNX 会话
+    warmup_engines()
 
     total_ok = total_fail = total_yellow = 0
     processed = 0

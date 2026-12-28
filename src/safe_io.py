@@ -6,7 +6,11 @@ Excel 单元格内容来自 OCR 文本/文件名/配置，属于不可信输入�
 """
 from __future__ import annotations
 
+import io
+import os
 import re
+import shutil
+import tempfile
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Sequence
@@ -97,3 +101,69 @@ def validate_output_path(
                               allowed_suffixes=allowed_suffixes):
         raise ValueError(f"输出路径不在允许的目录内或不是有效文件: {path}")
     return raw.resolve()
+
+
+def atomic_write_text(
+    path: str | Path,
+    text: str,
+    encoding: str = "utf-8",
+    backup: bool = False,
+) -> None:
+    """原子写入文本文件：同目录临时文件 → 刷盘 → os.replace，失败保留原文件。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}_", suffix=".tmp", dir=str(target.parent))
+    replaced = False
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if backup and target.exists():
+            shutil.copy2(target, target.with_name(f"{target.name}.bak"))
+        os.replace(tmp_name, target)
+        replaced = True
+    finally:
+        if not replaced:
+            Path(tmp_name).unlink(missing_ok=True)
+
+
+def config_text(cp) -> str:
+    """把 ConfigParser 序列化为字符串，供 atomic_write_text 使用。"""
+    buf = io.StringIO()
+    cp.write(buf)
+    return buf.getvalue()
+
+
+# schtasks /tr 在 cmd.exe 下解析，% 会展开环境变量，& | ^ <> " 可改变命令语义
+_UNSAFE_TR_CHARS = re.compile(r'[%"&|^<>\x00-\x1f\x7f]')
+_TASK_ARGS = {"--auto"}
+
+
+_TASK_EXE_NAMES = {"ly-oa.exe", "run.py"}
+
+
+def validate_task_exe(path: str | Path, allowed_root: Path,
+                      allowed_names: Sequence[str] = ()) -> Path:
+    """校验计划任务目标位于应用目录内、文件名属于白名单且为真实本机文件。"""
+    raw = Path(path)
+    if _UNSAFE_TR_CHARS.search(str(raw)) or _is_unc(raw) or not raw.is_absolute():
+        raise ValueError(f"计划任务路径包含非法字符或不是本机绝对路径: {path}")
+    p = raw.resolve(strict=True)
+    names = {n.lower() for n in (allowed_names or _TASK_EXE_NAMES)}
+    if not p.is_file() or p.name.lower() not in names or p.stat().st_size <= 0:
+        raise ValueError(f"计划任务目标不是有效的应用可执行文件: {p}")
+    if not is_within_roots(p, [allowed_root]):
+        raise ValueError(f"计划任务目标不在应用目录内: {p}")
+    return p
+
+
+def schtasks_tr(path: str | Path, args: Sequence[str] = ("--auto",)) -> str:
+    """构造安全的 schtasks /tr 参数字符串（路径加引号，参数仅限白名单）。"""
+    raw = Path(path)
+    if _UNSAFE_TR_CHARS.search(str(raw)):
+        raise ValueError(f"计划任务路径包含 cmd 元字符: {path}")
+    if any(arg not in _TASK_ARGS for arg in args):
+        raise ValueError(f"非法的计划任务参数: {args}")
+    return ' '.join([f'"{raw}"', *args])

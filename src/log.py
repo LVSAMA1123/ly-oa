@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+MAX_LOG_BYTES = 5 * 1024 * 1024   # 单个运行日志上限 5MB
+LOG_BACKUPS = 3                   # 保留 3 份轮转备份
+MAX_CRASH_LINES = 12              # errors.log 最多记录 12 行栈信息
 
 
 def _ensure_logger(path: Path) -> logging.Logger:
-    """为指定日志文件创建一个 logger(不带默认 handler,避免重复输出到控制台)."""
+    """为指定日志文件创建轮转 logger(不带默认 handler,避免重复输出到控制台)."""
     # 用日志文件路径做 logger 名,保证同一文件复用同一 logger
     name = f"lyoa_{path.resolve()}"
     logger = logging.getLogger(name)
@@ -19,11 +25,43 @@ def _ensure_logger(path: Path) -> logging.Logger:
 
     logger.propagate = False
     path.parent.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(path, encoding="utf-8")
+    handler = RotatingFileHandler(
+        path, maxBytes=MAX_LOG_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
     handler.setLevel(logging.INFO)
     handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
     logger.addHandler(handler)
     return logger
+
+
+def short_traceback(exc_text: str, max_lines: int = MAX_CRASH_LINES,
+                    base: Path | None = None) -> str:
+    """精简异常堆栈:限制行数并对本地绝对路径脱敏。"""
+    lines = exc_text.strip().splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    text = "\n".join(lines)
+    if base is not None:
+        text = text.replace(str(base), "<APP>")
+        text = text.replace(str(base.resolve()), "<APP>")
+    # 其它盘符绝对路径只保留文件名,减少用户目录等路径信息泄漏
+    text = re.sub(r"[A-Za-z]:\\[^\s\"',)]+", lambda m: Path(m.group(0)).name, text)
+    return text
+
+
+def append_crash_log(path: Path, text: str,
+                     max_bytes: int = MAX_LOG_BYTES,
+                     backup_count: int = LOG_BACKUPS) -> None:
+    """追加崩溃摘要,超过阈值时轮转,避免 errors.log 无限膨胀。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.stat().st_size > max_bytes:
+        for i in range(backup_count - 1, 0, -1):
+            src = path.with_name(f"{path.name}.{i}")
+            dst = path.with_name(f"{path.name}.{i + 1}")
+            if src.exists():
+                src.replace(dst)
+        path.replace(path.with_name(f"{path.name}.1"))
+    with path.open("a", encoding="utf-8") as f:
+        f.write(text)
 
 
 def log_run(

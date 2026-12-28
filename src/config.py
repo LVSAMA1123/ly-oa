@@ -62,6 +62,29 @@ def ensure_resources() -> None:
         shutil.copytree(str(src_dir), str(dst_dir))
 
 
+MIN_CONFIDENCE = 0.0
+MAX_CONFIDENCE = 1.0
+MIN_WORKERS = 1
+MAX_WORKERS = 32
+
+
+def validate_ocr_params(threshold, workers) -> tuple[float, int]:
+    """校验并归一化 OCR 参数,避免非法配置导致下次启动崩溃。"""
+    try:
+        conf = float(threshold)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"confidence_threshold 必须是 0~1 的数字: {threshold!r}") from e
+    if not (MIN_CONFIDENCE <= conf <= MAX_CONFIDENCE):
+        raise ValueError(f"confidence_threshold 超出范围 [{MIN_CONFIDENCE}, {MAX_CONFIDENCE}]: {conf}")
+    try:
+        nw = int(workers)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"workers 必须是 {MIN_WORKERS}~{MAX_WORKERS} 的整数: {workers!r}") from e
+    if not (MIN_WORKERS <= nw <= MAX_WORKERS):
+        raise ValueError(f"workers 超出范围 [{MIN_WORKERS}, {MAX_WORKERS}]: {nw}")
+    return conf, nw
+
+
 @dataclass
 class Config:
     日报_dir: Path | None       # centralized 输出目录,默认隐藏/不启用
@@ -94,6 +117,10 @@ class Config:
         log_dir = rel("log_dir", base / "logs")
         log_dir.mkdir(parents=True, exist_ok=True)
 
+        conf, workers = validate_ocr_params(
+            cp["ocr"].get("confidence_threshold", "0.85"),
+            cp["ocr"].get("workers", "8"),
+        )
         日报_dir = rel("日报_dir")
         cfg = cls(
             日报_dir=日报_dir,
@@ -101,13 +128,13 @@ class Config:
             template_path=rel("template"),
             log_dir=log_dir,
             log_file=log_dir / "ly-oa.log",
-            input_roots=[rel_part for part in p["input_roots"].split(",")
+            input_roots=[rel_part for part in p.get("input_roots", "").split(",")
                          if part.strip()
                          for rel_part in [Path(part.strip()) if Path(part.strip()).is_absolute()
                                           else base / part.strip()]],
-            confidence_threshold=float(cp["ocr"]["confidence_threshold"]),
+            confidence_threshold=conf,
             default_driver_name=cp["driver"].get("default_driver_name", "").strip(),
-            workers=int(cp["ocr"].get("workers", "8")),
+            workers=workers,
             auto_open_excel=cp.getboolean("gui", "auto_open_excel", fallback=True),
         )
         if not cfg.reference_xlsx.exists():

@@ -20,9 +20,15 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
-from .config import Config, base_dir
+from .config import Config, base_dir, validate_ocr_params
+from .gui_helpers import (
+    _BoundedCache, log_files_signature, parse_all_runs, same_photo_content,
+)
 from .notify import notify
-from .safe_io import validate_output_path
+from .safe_io import (
+    atomic_write_text, config_text, schtasks_tr,
+    validate_output_path, validate_task_exe,
+)
 
 try:
     from PIL import Image, ImageTk
@@ -969,7 +975,13 @@ class ConfigApp:
         self._load_config()
 
         self._running_proc: subprocess.Popen | None = None
+        self._running_busy = False      # 汇总等无子进程任务的占用标志
         self._running_lock = threading.Lock()
+        self._run_cache_sig = None
+        self._run_cache: list[dict] = []
+        self._run_log_cache = _BoundedCache(maxsize=64)
+        self._daily_rows_cache = _BoundedCache(maxsize=256)
+        self._pending_seq = 0
         self._task_cache: tuple[float, bool] = (0.0, False)
         self._task_querying = threading.Event()
         self._current_page = "dashboard"
@@ -1186,26 +1198,13 @@ class ConfigApp:
         return sorted(log_dir.glob("ly-oa_*.log"), reverse=True)
 
     def _all_runs(self) -> list[dict]:
-        """从所有日志解析 [RUN] 行 → 运行记录列表(新到旧,同日同模式取最新一次)."""
-        latest: dict[tuple[str, str], dict] = {}
-        for f in self._log_files():
-            try:
-                lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                continue
-            for line in reversed(lines):
-                if "[RUN]" not in line:
-                    continue
-                rec = {"_file": f.name}
-                for key in ("mode", "date", "images", "ok", "fail", "yellow", "status"):
-                    m = re.search(rf"\b{key}=(\S+)", line)
-                    rec[key] = m.group(1) if m else ""
-                ts = re.search(r"\[([\d\- :]+)\]", line)
-                rec["time"] = ts.group(1) if ts else ""
-                latest.setdefault((rec["date"], rec["mode"]), rec)
-        return sorted(latest.values(),
-                      key=lambda r: (r.get("date", ""), r.get("time", "")),
-                      reverse=True)
+        """按日志文件签名缓存解析结果，避免仪表盘刷新/窗口缩放反复读全部历史日志。"""
+        files = self._log_files()
+        sig = log_files_signature(files)
+        if sig != self._run_cache_sig:
+            self._run_cache = parse_all_runs(files)
+            self._run_cache_sig = sig
+        return list(self._run_cache)
 
     # ==============================================================
     # 页面 1:仪表盘
@@ -1275,21 +1274,22 @@ class ConfigApp:
         arrow = tk.Canvas(row, width=18, height=18, bg=T.CHIP, highlightthickness=0)
         arrow.pack(side="right", padx=(0, 10))
         draw_icon(arrow, "chevron", T.MUTED, 9, 9, 16)
-        row.bind("<Button-1>", lambda e: cmd())
+        row.bind("<Button-1>", lambda e: self._run_guarded(cmd))
         for child in [ic, tx, arrow]:
-            child.bind("<Button-1>", lambda e: cmd())
+            child.bind("<Button-1>", lambda e: self._run_guarded(cmd))
 
     def _goto_logs(self):
         self.show_page("logs")
 
-    def _draw_chart(self) -> None:
+    def _draw_chart(self, runs: list[dict] | None = None) -> None:
         c = self.chart_canvas
         c.delete("all")
         w = c.winfo_width()
         h = c.winfo_height()
         if w < 40 or h < 40:
             return
-        runs = self._all_runs()
+        if runs is None:
+            runs = self._all_runs()
         # 近 7 天日期与统计
         days = []
         today = date.today()
@@ -1329,8 +1329,7 @@ class ConfigApp:
                           font=T.F_TINY, fill=T.MUTED)
         c.create_line(20, base_y, w - 20, base_y, fill=T.BORDER)
 
-    @staticmethod
-    def _daily_data_rows(day_dir: Path) -> int:
+    def _daily_data_rows(self, day_dir: Path) -> int:
         """日报 xlsx 里已写入的照片行数(第 3 行到"合计"行之间、A 列为序号的行).
 
         程序每次跑某天都会重建日报,每张照片写一行(识别失败也写空行),
@@ -1347,24 +1346,33 @@ class ConfigApp:
         best = 0
         for x in xlsx_files:
             try:
+                st = x.stat()
+                key = (str(x.resolve()), st.st_mtime_ns, st.st_size)
+                cached, hit = self._daily_rows_cache.lookup(key)
+                if hit:
+                    best = max(best, cached)
+                    continue
                 wb = load_workbook(x, read_only=True, data_only=True)
-                ws = wb.active
-                total_row = None
-                rows = 0
-                for r, row in enumerate(ws.iter_rows(min_row=3, max_col=1,
-                                                     values_only=True), start=3):
-                    v = row[0] if row else None
-                    if isinstance(v, str) and "合计" in v:
-                        total_row = r
-                        break
-                    if isinstance(v, (int, float)) or (
-                            isinstance(v, str) and v.strip().isdigit()):
-                        rows += 1
-                # 没有"合计"行时,读到的都是数据行
-                if total_row is not None and rows > total_row - 3:
-                    rows = total_row - 3
+                try:
+                    ws = wb.active
+                    total_row = None
+                    rows = 0
+                    for r, row in enumerate(ws.iter_rows(min_row=3, max_col=1,
+                                                         values_only=True), start=3):
+                        v = row[0] if row else None
+                        if isinstance(v, str) and "合计" in v:
+                            total_row = r
+                            break
+                        if isinstance(v, (int, float)) or (
+                                isinstance(v, str) and v.strip().isdigit()):
+                            rows += 1
+                    # 没有"合计"行时,读到的都是数据行
+                    if total_row is not None and rows > total_row - 3:
+                        rows = total_row - 3
+                finally:
+                    wb.close()
+                self._daily_rows_cache.store(key, rows)
                 best = max(best, rows)
-                wb.close()
             except Exception:
                 continue
         return best
@@ -1400,14 +1408,36 @@ class ConfigApp:
             return 0, f"{label} · 未找到 {'/'.join(missing) or '日期文件夹'}"
         return pending, f"{label} · {'/'.join(checked)}"
 
+    def _refresh_pending_async(self) -> None:
+        """后台检查待识别照片，避免主线程逐个打开 xlsx 卡住界面。"""
+        self._pending_seq += 1
+        seq = self._pending_seq
+        self._set_kpi(self.kpi_wait, "…")
+
+        def worker():
+            try:
+                pending, trend = self._pending_yesterday()
+                self.root.after(0, lambda: self._pending_done(seq, pending, trend))
+            except Exception as e:
+                try:
+                    self.root.after(0, lambda: self._pending_done(seq, 0, f"检查失败: {e}"))
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pending_done(self, seq: int, pending: int, trend: str) -> None:
+        if seq != self._pending_seq:
+            return
+        self._set_kpi(self.kpi_wait, str(pending))
+        self._set_kpi_trend(self.kpi_wait, trend)
+
     def _refresh_dashboard(self) -> None:
         runs = self._all_runs()
         roots = self._input_roots()
 
-        # 待识别照片:只检查上一天(今天-1)各车间的日期文件夹
-        pending, trend = self._pending_yesterday()
-        self._set_kpi(self.kpi_wait, str(pending))
-        self._set_kpi_trend(self.kpi_wait, trend)
+        # 待识别照片:后台只检查上一天(今天-1)各车间的日期文件夹
+        self._refresh_pending_async()
 
         # 上次运行
         if runs:
@@ -1433,8 +1463,8 @@ class ConfigApp:
         self._set_kpi(self.kpi_ws, str(len(roots)))
         self._set_kpi_trend(self.kpi_ws, " · ".join(r.name for r in roots[:2]) or "未配置")
 
-        # 最近日报表格已移除,仅刷新图表
-        self._draw_chart()
+        # 最近日报表格已移除,仅刷新图表(复用上面的 runs)
+        self._draw_chart(runs)
 
     def _set_kpi(self, card_widget, value, is_text=False):
         val_lbl = getattr(card_widget, "_kpi_val", None)
@@ -1470,6 +1500,12 @@ class ConfigApp:
         self.photo_check_btn.pack(side="left", padx=(0, 6))
         self.photo_info = tk.Label(bar, text="", font=T.F_LABEL, fg=T.MUTED, bg=T.BG)
         self.photo_info.pack(side="right")
+        self.next_thumb_btn = self._rbtn(
+            bar, "下一页 ▶", self._next_thumb_page, "ghost", width=82, height=30)
+        self.next_thumb_btn.pack(side="right", padx=(0, 8))
+        self.prev_thumb_btn = self._rbtn(
+            bar, "◀ 上一页", self._prev_thumb_page, "ghost", width=82, height=30)
+        self.prev_thumb_btn.pack(side="right", padx=(0, 6))
 
         # 主体:左侧目录树 + 右侧缩略图
         body = tk.Frame(wrap, bg=T.BG)
@@ -1498,7 +1534,12 @@ class ConfigApp:
         self.photo_canvas.pack(fill="both", expand=True, padx=8, pady=8)
         self.photo_canvas.bind("<Configure>", lambda e: self._render_thumbs())
         self._photo_files: list[Path] = []
-        self._thumb_refs = []  # 防止 PhotoImage 被回收
+        self._photo_files_version = 0
+        self._thumb_refs = _BoundedCache(maxsize=160)  # 防止 PhotoImage 被回收且有上限
+        self._thumb_pil_cache = _BoundedCache(maxsize=96)
+        self._thumb_page = 0
+        self._thumb_render_key = None
+        self._thumb_gen = 0
         self._current_dir: Path | None = None
 
     def _choose_photo_dir(self) -> None:
@@ -1608,58 +1649,132 @@ class ConfigApp:
 
     def _load_photos(self, files: list[Path]) -> None:
         self._photo_files = list(files)
+        self._photo_files_version += 1
+        self._thumb_page = 0
+        self._thumb_render_key = None
         self._render_thumbs()
 
-    def _render_thumbs(self) -> None:
+    def _goto_thumb_page(self, delta: int) -> None:
+        self._thumb_page = max(0, self._thumb_page + delta)
+        self._render_thumbs()
+
+    def _prev_thumb_page(self) -> None:
+        self._goto_thumb_page(-1)
+
+    def _next_thumb_page(self) -> None:
+        self._goto_thumb_page(1)
+
+    def _decode_thumb(self, f: Path, size: tuple[int, int]):
+        """后台解码单张缩略图：JPEG draft 降采样 + 有界 LRU，避免全量解码原图。"""
+        if not _HAS_PIL:
+            return None
+        try:
+            st = f.stat()
+            key = (str(f.resolve()), st.st_mtime_ns, st.st_size, size)
+            cached, hit = self._thumb_pil_cache.lookup(key)
+            if hit:
+                return cached
+            with Image.open(f) as raw:
+                if hasattr(raw, "draft"):
+                    raw.draft("RGB", size)
+                img = raw.convert("RGB")
+                img.thumbnail(size)
+            self._thumb_pil_cache.store(key, img)
+            return img
+        except Exception:
+            return None
+
+    def _load_thumbs_async(self, gen: int, page_files: list[Path],
+                           slots: list[tuple[int, int, int]],
+                           size: tuple[int, int]) -> None:
+        items = []
+        for f, (idx, cx, cy) in zip(page_files, slots):
+            if gen != self._thumb_gen:
+                return
+            items.append((idx, cx, cy, self._decode_thumb(f, size)))
+        if gen != self._thumb_gen:
+            return
+        try:
+            self.root.after(0, lambda: self._apply_thumbs(gen, items))
+        except Exception:
+            pass
+
+    def _apply_thumbs(self, gen: int, items: list[tuple]) -> None:
+        if gen != self._thumb_gen:
+            return
         c = self.photo_canvas
-        c.delete("all")
-        self._thumb_refs.clear()
+        for idx, cx, cy, img in items:
+            if img is None:
+                continue
+            try:
+                photo = ImageTk.PhotoImage(img)
+            except Exception:
+                continue
+            self._thumb_refs.store((gen, idx), photo)
+            c.create_image(cx, cy, image=photo)
+
+    def _render_thumbs(self) -> None:
+        """仅渲染当前可视页，缩略图在后台线程解码，避免主线程全量解码原图。"""
+        c = self.photo_canvas
+        cw, ch = c.winfo_width(), c.winfo_height()
+        if cw < 40 or ch < 40:
+            return
         files = getattr(self, "_photo_files", [])
-        self.photo_info.config(text=f"共 {len(files)} 张照片")
+        cell_w, cell_h = 150, 140
+        cols = max(1, (cw - 16) // cell_w)
+        rows_per_page = max(1, (ch - 16) // cell_h)
+        per_page = cols * rows_per_page
+        pages = max(1, (len(files) + per_page - 1) // per_page)
+        self._thumb_page = min(getattr(self, "_thumb_page", 0), pages - 1)
+        key = (cw, ch, self._thumb_page, len(files), self._photo_files_version)
+        if key == self._thumb_render_key:
+            return
+        self._thumb_render_key = key
+        self._thumb_gen += 1
+        gen = self._thumb_gen
+        self._thumb_refs.clear()
+        c.delete("all")
         if not files:
+            self.photo_info.config(text="共 0 张照片")
+            self.prev_thumb_btn.config(state="disabled")
+            self.next_thumb_btn.config(state="disabled")
             msg = ("尚未选择文件夹\n\n点击「＋ 选择文件夹」添加要整理的照片目录\n"
                    "照片整理只访问你自己选择的文件夹" if not self._photo_dirs()
                    else "该目录暂无照片")
-            c.create_text(max(120, c.winfo_width() // 2), max(100, c.winfo_height() // 2),
+            c.create_text(max(120, cw // 2), max(100, ch // 2),
                           text=msg, font=T.F_BODY, fill=T.MUTED, justify="center")
             return
-        cw = c.winfo_width()
-        cell_w, cell_h = 150, 140
-        cols = max(1, (cw - 16) // cell_w)
-        for i, f in enumerate(files):
+        start = self._thumb_page * per_page
+        page_files = files[start:start + per_page]
+        self.photo_info.config(
+            text=f"共 {len(files)} 张照片 · 第 {self._thumb_page + 1}/{pages} 页")
+        self.prev_thumb_btn.config(state="normal" if self._thumb_page > 0 else "disabled")
+        self.next_thumb_btn.config(state="normal" if self._thumb_page + 1 < pages else "disabled")
+        slots = []
+        for i, f in enumerate(page_files):
             row, col = divmod(i, cols)
             x = 8 + col * cell_w
             y = 8 + row * cell_h
-            # 卡片底
             c.create_rectangle(x, y, x + cell_w - 8, y + cell_h - 8,
                                fill=T.CHIP, outline=T.BORDER, width=1)
-            # 缩略图
-            thumb = None
-            if _HAS_PIL:
-                try:
-                    img = Image.open(f)
-                    img.thumbnail((cell_w - 24, cell_h - 48))
-                    thumb = ImageTk.PhotoImage(img)
-                    self._thumb_refs.append(thumb)
-                    c.create_image(x + (cell_w - 8) // 2, y + 52, image=thumb)
-                except Exception:
-                    thumb = None
-            if thumb is None:
-                c.create_rectangle(x + 20, y + 16, x + cell_w - 28, y + 88,
-                                   fill="#EEF0F2", outline="")
-                c.create_text(x + (cell_w - 8) // 2, y + 52, text="无预览",
-                              font=T.F_TINY, fill=T.MUTED)
+            cx, cy = x + (cell_w - 8) // 2, y + 52
+            c.create_rectangle(x + 20, y + 16, x + cell_w - 28, y + 88,
+                               fill="#EEF0F2", outline="")
+            slots.append((start + i, cx, cy))
             name = f.name
             if len(name) > 16:
                 name = name[:14] + "…"
-            c.create_text(x + (cell_w - 8) // 2, y + cell_h - 28, text=name,
+            c.create_text(cx, y + cell_h - 28, text=name,
                           font=T.F_TINY, fill=T.TEXT)
+        threading.Thread(target=self._load_thumbs_async,
+                         args=(gen, page_files, slots, (cell_w - 24, cell_h - 48)),
+                         daemon=True).start()
 
     # ------------------------------------------------------------------
     # 照片按日期归档:OCR 识别画面内的业务日期 -> 建日期文件夹 -> 移入/复制对应照片
     # 一张汇总表截图可能跨多个日期,每个日期文件夹各放一份(主日期移动,其余复制)
     # ------------------------------------------------------------------
-    _photo_date_cache: dict[tuple, list[date]] = {}
+    _photo_date_cache = _BoundedCache(maxsize=512)
     _photo_cache_lock = threading.Lock()
     _PH_MIN_VOTES = 3        # 主日期最低票数
     _PH_MIN_RATIO = 0.25    # 次要日期至少为主日期票数的 1/4,避免噪声当天
@@ -1724,9 +1839,9 @@ class ConfigApp:
             key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
         except OSError:
             return []
-        with cls._photo_cache_lock:
-            if key in cls._photo_date_cache:
-                return cls._photo_date_cache[key]
+        cached, hit = cls._photo_date_cache.lookup(key)
+        if hit:
+            return cached
         result: list[date] = []
         try:
             from .image_io import imread
@@ -1744,8 +1859,7 @@ class ConfigApp:
                 result = [d for d, _ in cls._vote_photo_dates(texts, year)]
         except Exception:
             result = []
-        with cls._photo_cache_lock:
-            cls._photo_date_cache[key] = result
+        cls._photo_date_cache.store(key, result)
         return result
 
     @classmethod
@@ -1776,6 +1890,9 @@ class ConfigApp:
         if getattr(self, "_photo_busy", False):
             self._photo_cancel.set()
             self._set_status("正在取消当前任务...", "info")
+            return
+        if self._is_running():
+            app_msg(self.root, "提示", "识别或汇总任务运行中,请等待完成", kind="warning")
             return
         root = self._organize_root()
         if not root or not root.exists():
@@ -1840,7 +1957,7 @@ class ConfigApp:
             for dst in targets[1:]:
                 try:
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    if dst.exists() and dst.stat().st_size == f.stat().st_size:
+                    if dst.exists() and same_photo_content(dst, f):
                         continue  # 已有一份相同照片,幂等跳过
                     real = self._free_name(dst)
                     shutil.copy2(str(f), str(real))
@@ -1919,6 +2036,9 @@ class ConfigApp:
             self._photo_cancel.set()
             self._set_status("正在取消当前任务...", "info")
             return
+        if self._is_running():
+            app_msg(self.root, "提示", "识别或汇总任务运行中,请等待完成", kind="warning")
+            return
         root = self._organize_root()
         if not root or not root.exists():
             app_msg(self.root, "提示", "请先点击「＋ 选择文件夹」选择要整理的根目录")
@@ -1961,8 +2081,8 @@ class ConfigApp:
         total = len(photos)
         # 先预热 OCR 引擎,避免多线程同时首次初始化会话
         try:
-            from .ocr import get_engine
-            get_engine()
+            from .ocr import warmup_engines
+            warmup_engines()
         except Exception:
             pass
         # 阶段1:并行 OCR(与 main.py 一样共享 get_engine),分批提交以便及时取消
@@ -2002,7 +2122,7 @@ class ConfigApp:
             for dst in targets[1:]:
                 try:
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    if dst.exists() and dst.stat().st_size == f.stat().st_size:
+                    if dst.exists() and same_photo_content(dst, f):
                         continue
                     real = self._free_name(dst)
                     shutil.copy2(str(f), str(real))
@@ -2010,7 +2130,7 @@ class ConfigApp:
                 except OSError as e:
                     failed.append(f"{f.relative_to(root)} (副本): {e}")
             main = targets[0]
-            if main.exists() and main.stat().st_size == f.stat().st_size:
+            if main.exists() and same_photo_content(main, f):
                 skipped.append(f"{f.relative_to(root)}  (目标已有相同文件 {main.relative_to(root)})")
                 continue
             try:
@@ -2284,7 +2404,13 @@ class ConfigApp:
         单次运行在日志文件中的结构是先若干明细行、最后一条 [RUN] 汇总行,
         因此按 [RUN] 切块,只保留 [RUN] 中 date=date_str 的那一块。
         """
-        for f in self._log_files():
+        files = self._log_files()
+        key = (date_str, log_files_signature(files))
+        cached, hit = self._run_log_cache.lookup(key)
+        if hit:
+            return list(cached)
+        result: list[str] = []
+        for f in files:
             try:
                 lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
@@ -2298,8 +2424,10 @@ class ConfigApp:
                         matched = buf
                     buf = []
             if matched is not None:
-                return matched
-        return []
+                result = matched
+                break
+        self._run_log_cache.store(key, result)
+        return list(result)
 
     def _refresh_log_content(self) -> None:
         filt = self.log_filter.get()
@@ -2453,15 +2581,14 @@ class ConfigApp:
                 self.cp.getboolean("gui", "auto_open_excel", fallback=True))
 
     def _save_auto_open(self) -> None:
-        """自动打开表格开关即时生效并写入 config.ini,无需再点保存配置."""
+        """自动打开表格开关即时生效并原子写入 config.ini,无需再点保存配置."""
         try:
             if not self.cp.has_section("gui"):
                 self.cp.add_section("gui")
             self.cp["gui"]["auto_open_excel"] = (
                 "true" if self.auto_open_var.get() else "false")
-            with self.cfg_path.open("w", encoding="utf-8") as f:
-                self.cp.write(f)
-        except (OSError, configparser.Error):
+            atomic_write_text(self.cfg_path, config_text(self.cp))
+        except (OSError, configparser.Error, ValueError):
             pass
 
     def _to_config_path(self, abs_path: str) -> str:
@@ -2484,15 +2611,27 @@ class ConfigApp:
 
     def _save_config(self) -> None:
         roots = [self.input_list.get(i) for i in range(self.input_list.size())]
-        self.cp["paths"]["input_roots"] = ", ".join(roots)
         try:
-            self.cp["ocr"]["confidence_threshold"] = self.conf_entry.get().strip() or "0.85"
-            self.cp["ocr"]["workers"] = self.workers_entry.get().strip() or "8"
-        except (KeyError, configparser.Error):
-            pass
-        self.cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.cfg_path.open("w", encoding="utf-8") as f:
-            self.cp.write(f)
+            conf, workers = validate_ocr_params(
+                self.conf_entry.get().strip() or "0.85",
+                self.workers_entry.get().strip() or "8")
+        except ValueError as e:
+            self._set_status("配置参数无效", "error")
+            app_msg(self.root, "参数错误", str(e), kind="warning")
+            return
+        if not self.cp.has_section("paths"):
+            self.cp.add_section("paths")
+        if not self.cp.has_section("ocr"):
+            self.cp.add_section("ocr")
+        self.cp["paths"]["input_roots"] = ", ".join(roots)
+        self.cp["ocr"]["confidence_threshold"] = str(conf)
+        self.cp["ocr"]["workers"] = str(workers)
+        try:
+            atomic_write_text(self.cfg_path, config_text(self.cp))
+        except (OSError, ValueError) as e:
+            self._set_status("配置保存失败", "error")
+            app_msg(self.root, "错误", f"保存配置失败: {e}", kind="error")
+            return
         self._set_status("配置已保存", "ok")
         app_msg(self.root, "完成", "配置已保存", kind="success")
     # ---------------- 定时任务 ----------------
@@ -2529,14 +2668,31 @@ class ConfigApp:
 
     def _apply_task(self) -> None:
         exe_path = self._get_exe_path()
-        if self.task_enabled.get():
-            time_str = f"{self.task_hour.get()}:{self.task_minute.get()}"
-            cmd = ["schtasks", "/create", "/tn", DEFAULT_TASK_NAME,
-                   "/tr", f'"{exe_path}" --auto', "/sc", "daily", "/st", time_str, "/f"]
-            action = "创建"
-        else:
-            cmd = ["schtasks", "/delete", "/tn", DEFAULT_TASK_NAME, "/f"]
-            action = "删除"
+        action = "创建" if self.task_enabled.get() else "删除"
+        try:
+            if action == "创建":
+                # 只允许应用目录内的本机可执行文件，防止计划任务指向任意程序
+                exe = validate_task_exe(exe_path, base_dir())
+                time_str = f"{self.task_hour.get()}:{self.task_minute.get()}"
+                if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", time_str):
+                    raise ValueError(f"执行时间格式无效: {time_str}")
+                # /f 会静默覆盖已有任务，覆盖前先向用户确认
+                if self._task_exists() and not messagebox.askyesno(
+                        "确认覆盖", "每日计划任务已存在，是否用当前程序路径覆盖？",
+                        parent=self.root):
+                    self._set_status("已取消覆盖计划任务", "idle")
+                    self._refresh_task_status()
+                    return
+                cmd = ["schtasks", "/create", "/tn", DEFAULT_TASK_NAME,
+                       "/tr", schtasks_tr(exe, ("--auto",)),
+                       "/sc", "daily", "/st", time_str, "/f"]
+            else:
+                cmd = ["schtasks", "/delete", "/tn", DEFAULT_TASK_NAME, "/f"]
+        except ValueError as e:
+            self._set_status(f"定时任务{action}失败", "error")
+            app_msg(self.root, "错误", str(e), kind="error")
+            self._refresh_task_status()
+            return
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, encoding="gbk", check=False)
             if result.returncode == 0:
@@ -2600,13 +2756,37 @@ class ConfigApp:
         except Exception as e:
             app_msg(self.root, "错误", str(e), kind="error")
     # ---------------- 运行控制 ----------------
+    def _begin_busy(self) -> bool:
+        """原子占用运行槽位，保证识别与汇总不会并发写同一状态/日报。"""
+        with self._running_lock:
+            if self._running_busy:
+                return False
+            if self._running_proc is not None and self._running_proc.poll() is None:
+                return False
+            self._running_busy = True
+            return True
+
+    def _end_busy(self) -> None:
+        with self._running_lock:
+            self._running_busy = False
+
     def _is_running(self) -> bool:
         with self._running_lock:
+            if self._running_busy:
+                return True
             return self._running_proc is not None and self._running_proc.poll() is None
+
+    def _run_guarded(self, command) -> None:
+        if self._is_running():
+            app_msg(self.root, "提示", "已有任务正在运行,请等待完成", kind="warning")
+            return
+        command()
 
     def _set_running(self, running: bool) -> None:
         state = "disabled" if running else "normal"
-        for b in [self.tb_run_btn, self.save_btn]:
+        buttons = [getattr(self, "tb_run_btn", None), getattr(self, "save_btn", None),
+                   *getattr(self, "run_btns", [])]
+        for b in buttons:
             if b is not None:
                 try:
                     b.config(state=state)
@@ -2636,7 +2816,7 @@ class ConfigApp:
         d.show()
 
     def _run_for_date(self, date_str: str, input_override: Path | None = None) -> None:
-        if self._is_running():
+        if not self._begin_busy():
             app_msg(self.root, "提示", "已有任务正在运行,请等待完成", kind="warning")
             return
         self._save_config_quiet()
@@ -2684,13 +2864,12 @@ class ConfigApp:
         threading.Thread(target=reader, daemon=True).start()
 
     def _save_config_quiet(self) -> None:
-        """运行前静默保存当前配置(不弹提示)."""
+        """运行前静默原子保存当前配置(不弹提示)."""
         try:
             roots = [self.input_list.get(i) for i in range(self.input_list.size())]
-            if roots:
+            if roots and self.cp.has_section("paths"):
                 self.cp["paths"]["input_roots"] = ", ".join(roots)
-            with self.cfg_path.open("w", encoding="utf-8") as f:
-                self.cp.write(f)
+            atomic_write_text(self.cfg_path, config_text(self.cp))
         except Exception:
             pass
 
@@ -2724,6 +2903,9 @@ class ConfigApp:
             app_msg(self.root, "提示", f"未找到统计汇总模板,请放到 {tpl_dir}", kind="warning")
             return
 
+        if not self._begin_busy():
+            app_msg(self.root, "提示", "已有任务正在运行,请等待完成", kind="warning")
+            return
         self._set_status("正在生成汇总表…", "running")
         self._set_running(True)
 
@@ -2769,6 +2951,7 @@ class ConfigApp:
         return d.show()
 
     def _summary_done(self, n: int, out_path: Path, err) -> None:
+        self._end_busy()
         self._set_running(False)
         if err is not None:
             self._set_status(f"汇总失败: {err}", "error")
@@ -2785,6 +2968,7 @@ class ConfigApp:
     def _finish_run(self, date_str: str, exit_code=None) -> None:
         with self._running_lock:
             self._running_proc = None
+            self._running_busy = False
         self._set_running(False)
         if exit_code is not None:
             self._run_exit_codes[date_str] = exit_code
