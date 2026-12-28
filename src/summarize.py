@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import calendar
 import re
-import shutil
 from copy import copy
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from openpyxl import load_workbook
+
+from .excel_io import _atomic_copy_and_edit
+from .safe_io import safe_cell_value
 
 _DAY_FILE_RE = re.compile(r"日统计表\D*(\d+)")
 _DATE_DIR_RE = re.compile(r"^(\d{4})[年\-./]0?(\d{1,2})[月\-./]0?(\d{1,2})日?$")
@@ -93,7 +95,7 @@ def _collect(input_roots: list[Path]) -> list[tuple[str, date, int, float]]:
         if not root.exists():
             continue
         for xlsx in sorted(root.rglob("*日统计表*.xlsx")):
-            if xlsx.name.startswith("~$") or xlsx in seen:
+            if xlsx.name.startswith("~$") or ".bak." in xlsx.name or xlsx in seen:
                 continue
             seen.add(xlsx)
             day = _day_from_name(xlsx)
@@ -190,78 +192,78 @@ def summarize_roots(
         days.append(d)
         d += timedelta(days=1)
 
-    # 复制模板
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(template_path, output_path)
-    wb = load_workbook(output_path)
-    ws = wb.active
-
-    header_row = _find_header_row(ws)
-    if header_row is None:
-        header_row = _FALLBACK_HEADER_ROW
-    data_start = header_row + 1
-
-    total_row = _find_total_row(ws, data_start)
-    if total_row is None:
-        total_row = ws.max_row + 1
-        if total_row > data_start:
-            _copy_row_style(ws, total_row - 1, total_row)
-
-    n = len(days)
-    available = total_row - data_start
-    if n > available:
-        ws.insert_rows(total_row, n - available)
-        for r in range(total_row, total_row + (n - available)):
-            _copy_row_style(ws, data_start, r)
-        total_row += n - available
-    elif n < available:
-        ws.delete_rows(data_start + n, available - n)
-        total_row = data_start + n
-
-    # 清空数据区旧值(保留样式)
-    for r in range(data_start, total_row):
-        for c in range(1, 10):
-            ws.cell(row=r, column=c).value = None
-
-    # 逐日写入(H=D+F 合计车数, I=E+G 合计重量)
     used = 0
-    for i, day in enumerate(days):
-        r = data_start + i
-        out_c, out_w = index.get((out_workshop, day), (None, None))
-        in_c, in_w = index.get((in_workshop, day), (None, None))
-        if out_c or in_c:
-            used += 1
-        ws.cell(row=r, column=1, value=i + 1)
-        ws.cell(row=r, column=2, value=f"{day.year}.{day.month}.{day.day}")
-        ws.cell(row=r, column=3, value=goods_name)
-        if out_c:
-            ws.cell(row=r, column=4, value=out_c)
-        if out_w is not None:
-            ws.cell(row=r, column=5, value=out_w)
-        if in_c:
-            ws.cell(row=r, column=6, value=in_c)
-        if in_w is not None:
-            ws.cell(row=r, column=7, value=in_w)
-        ws.cell(row=r, column=8, value=f"=D{r}+F{r}")
-        ws.cell(row=r, column=9, value=f"=E{r}+G{r}")
 
-    # 合计行
-    last = data_start + n - 1
-    ws.cell(row=total_row, column=1, value="合计")
-    ws.cell(row=total_row, column=2, value=None)
-    ws.cell(row=total_row, column=3, value=None)
-    ws.cell(row=total_row, column=4, value=f"=SUM(D{data_start}:D{last})")
-    ws.cell(row=total_row, column=5, value=f"=SUM(E{data_start}:E{last})")
-    ws.cell(row=total_row, column=6, value=f"=SUM(F{data_start}:F{last})")
-    ws.cell(row=total_row, column=7, value=f"=SUM(G{data_start}:G{last})")
-    ws.cell(row=total_row, column=8, value=f"=D{total_row}+F{total_row}")
-    ws.cell(row=total_row, column=9, value=f"=E{total_row}+G{total_row}")
+    def _populate(wb) -> None:
+        nonlocal used
+        ws = wb.active
 
-    # 标题:模板里已有日期范围则替换;没有则保持原样(与手算表一致)
-    title_cell = ws.cell(row=1, column=1)
-    if isinstance(title_cell.value, str) and _TITLE_RANGE_RE.search(title_cell.value):
-        rng = f"（{start.strftime('%Y.%m.%d')}至{end.strftime('%Y.%m.%d')}）"
-        title_cell.value = _TITLE_RANGE_RE.sub(rng, title_cell.value)
+        header_row = _find_header_row(ws)
+        if header_row is None:
+            header_row = _FALLBACK_HEADER_ROW
+        data_start = header_row + 1
 
-    wb.save(output_path)
+        total_row = _find_total_row(ws, data_start)
+        if total_row is None:
+            total_row = ws.max_row + 1
+            if total_row > data_start:
+                _copy_row_style(ws, total_row - 1, total_row)
+
+        n = len(days)
+        available = total_row - data_start
+        if n > available:
+            ws.insert_rows(total_row, n - available)
+            for r in range(total_row, total_row + (n - available)):
+                _copy_row_style(ws, data_start, r)
+            total_row += n - available
+        elif n < available:
+            ws.delete_rows(data_start + n, available - n)
+            total_row = data_start + n
+
+        # 清空数据区旧值(保留样式)
+        for r in range(data_start, total_row):
+            for c in range(1, 10):
+                ws.cell(row=r, column=c).value = None
+
+        # 逐日写入(H=D+F 合计车数, I=E+G 合计重量)
+        used = 0
+        for i, day in enumerate(days):
+            r = data_start + i
+            out_c, out_w = index.get((out_workshop, day), (None, None))
+            in_c, in_w = index.get((in_workshop, day), (None, None))
+            if out_c or in_c:
+                used += 1
+            ws.cell(row=r, column=1, value=i + 1)
+            ws.cell(row=r, column=2, value=f"{day.year}.{day.month}.{day.day}")
+            ws.cell(row=r, column=3, value=safe_cell_value(goods_name))
+            if out_c:
+                ws.cell(row=r, column=4, value=out_c)
+            if out_w is not None:
+                ws.cell(row=r, column=5, value=out_w)
+            if in_c:
+                ws.cell(row=r, column=6, value=in_c)
+            if in_w is not None:
+                ws.cell(row=r, column=7, value=in_w)
+            ws.cell(row=r, column=8, value=f"=D{r}+F{r}")
+            ws.cell(row=r, column=9, value=f"=E{r}+G{r}")
+
+        # 合计行
+        last = data_start + n - 1
+        ws.cell(row=total_row, column=1, value="合计")
+        ws.cell(row=total_row, column=2, value=None)
+        ws.cell(row=total_row, column=3, value=None)
+        ws.cell(row=total_row, column=4, value=f"=SUM(D{data_start}:D{last})")
+        ws.cell(row=total_row, column=5, value=f"=SUM(E{data_start}:E{last})")
+        ws.cell(row=total_row, column=6, value=f"=SUM(F{data_start}:F{last})")
+        ws.cell(row=total_row, column=7, value=f"=SUM(G{data_start}:G{last})")
+        ws.cell(row=total_row, column=8, value=f"=D{total_row}+F{total_row}")
+        ws.cell(row=total_row, column=9, value=f"=E{total_row}+G{total_row}")
+
+        # 标题:模板里已有日期范围则替换;没有则保持原样(与手算表一致)
+        title_cell = ws.cell(row=1, column=1)
+        if isinstance(title_cell.value, str) and _TITLE_RANGE_RE.search(title_cell.value):
+            rng = f"（{start.strftime('%Y.%m.%d')}至{end.strftime('%Y.%m.%d')}）"
+            title_cell.value = safe_cell_value(_TITLE_RANGE_RE.sub(rng, title_cell.value))
+
+    _atomic_copy_and_edit(template_path, output_path, _populate)
     return used, output_path

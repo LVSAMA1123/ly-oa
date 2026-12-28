@@ -249,40 +249,35 @@ def _n_workers(cfg: Config) -> int:
     return max(1, min(want, cpu))
 
 
-def _run_batch(images: list[Path], target_date: date, cfg: Config,
-               template: dict, out_path: Path,
-               profile: WorkshopProfile) -> tuple[int, int, int]:
-    """两波并行识别 + 写日报.返回 (成功, 失败, 标黄行数).
+_PREPROCESS_BATCH = 24  # 单批驻留内存的预处理图像上限，控制大批量 OCR 内存峰值
 
-    OCR 是纯 CPU 计算,逐张串行会浪费其余核心。这里分两波:
-      1) 所有图片先跑 0°;2) 0° 不够好的图片,把 90/180/270 三个方向并行跑。
-    这样"难图"的多次方向尝试也摊到多个核上,而不是卡住单个工作线程串行重试。
-    结果仍按输入顺序收集,排序/写 Excel 与原逻辑完全一致。
+
+def _process_chunk(chunk: list[Path], target_date: date, cfg: Config,
+                   template: dict, profile: WorkshopProfile,
+                   nw: int) -> list[tuple[Path, ParseResult | None]]:
+    """处理一批图片:读图+预处理 → 两波并行 OCR → 择优合并。
+
+    只保留本批预处理后的 ndarray;chunk 处理完即释放,避免全量图像常驻内存。
     """
-    nw = _n_workers(cfg)
-
-    # 读图 + 一次性预处理(尺寸归一/去倾斜/增强);并行摊薄大图解码与 Hough 耗时,
-    # 并让内存里只保留归一化后的小图。读失败单独记日志。
     def _load_one(p: Path) -> np.ndarray | None:
         img = imread(p)
         return None if img is None else preprocess_image(img)
 
     loaded: dict[Path, np.ndarray | None] = {}
-    if nw > 1 and len(images) > 1:
+    if nw > 1 and len(chunk) > 1:
         with ThreadPoolExecutor(max_workers=nw) as ex:
-            pairs = zip(images, ex.map(_load_one, images))
-            for p, img in pairs:
+            for p, img in zip(chunk, ex.map(_load_one, chunk)):
                 loaded[p] = img
                 if img is None:
                     log_image(cfg.log_file, p.name, "FAIL", "读图失败")
     else:
-        for p in images:
+        for p in chunk:
             img = _load_one(p)
             loaded[p] = img
             if img is None:
                 log_image(cfg.log_file, p.name, "FAIL", "读图失败")
 
-    ok_imgs = [p for p in images if loaded[p] is not None]
+    ok_imgs = [p for p in chunk if loaded[p] is not None]
 
     # 第一波:所有图片 0°
     def _orient0(p: Path) -> tuple[Path, ParseResult]:
@@ -324,7 +319,7 @@ def _run_batch(images: list[Path], target_date: date, cfg: Config,
 
     # 汇总:每张选最优方向 + 收尾(日期兜底/打印)
     results: list[tuple[Path, ParseResult | None]] = []
-    for p in images:
+    for p in chunk:
         if loaded[p] is None:
             results.append((p, None))
             continue
@@ -340,6 +335,28 @@ def _run_batch(images: list[Path], target_date: date, cfg: Config,
             best_pr, [first[p]] + list(second.get(p, {}).values()),
             cfg, profile, target_date)
         results.append((p, _finalize(p, best_pr, best_angle, target_date, cfg)))
+
+    loaded.clear()
+    first.clear()
+    second.clear()
+    return results
+
+
+def _run_batch(images: list[Path], target_date: date, cfg: Config,
+               template: dict, out_path: Path,
+               profile: WorkshopProfile,
+               batch_size: int = _PREPROCESS_BATCH) -> tuple[int, int, int]:
+    """分批两波并行识别 + 写日报.返回 (成功, 失败, 标黄行数).
+
+    每批最多同时驻留 batch_size 张预处理图像,结果按输入顺序收集,
+    排序/写 Excel 与原全量加载逻辑完全一致。
+    """
+    nw = _n_workers(cfg)
+    size = max(1, int(batch_size))
+    results: list[tuple[Path, ParseResult | None]] = []
+    for start in range(0, len(images), size):
+        chunk = images[start:start + size]
+        results.extend(_process_chunk(chunk, target_date, cfg, template, profile, nw))
 
     rows: list[tuple[Record, dict[str, str], Path]] = []
     ok = fail = 0
@@ -369,7 +386,8 @@ def _run_batch(images: list[Path], target_date: date, cfg: Config,
     ordered_images = [p for _r, _y, p in rows]
     n_yellow = sum(1 for y in yellows if y)
     create_daily_xlsx(records, yellows, out_path, cfg.reference_xlsx,
-                      image_paths=ordered_images, workshop_name=profile.name)
+                      image_paths=ordered_images, workshop_name=profile.name,
+                      allowed_roots=[*cfg.input_roots, out_path.parent])
     return ok, fail, n_yellow
 
 

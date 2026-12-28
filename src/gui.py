@@ -22,6 +22,7 @@ from tkinter.scrolledtext import ScrolledText
 
 from .config import Config, base_dir
 from .notify import notify
+from .safe_io import validate_output_path
 
 try:
     from PIL import Image, ImageTk
@@ -1340,7 +1341,7 @@ class ConfigApp:
         except ImportError:
             return 0
         xlsx_files = [f for f in sorted(day_dir.glob("*.xlsx"))
-                      if not f.name.startswith("~$")]
+                      if not f.name.startswith("~$") and ".bak." not in f.name]
         if not xlsx_files:
             return 0
         best = 0
@@ -2792,32 +2793,47 @@ class ConfigApp:
         summary = ""
         rec = {"date": date_str, "status": ""}
         output_files = []
+        cfg = None
         try:
             cfg = Config.load()
-            log_path = cfg.log_dir / f"ly-oa_{date_str.replace('-', '')}.log"
-            if log_path.exists():
-                lines = read_run_log_lines(log_path, offset)
-                for line in reversed(lines):
-                    if "总计:" in line:
-                        summary = line.strip()
-                        break
-                if not summary and lines:
-                    summary = lines[-1].strip()
-                for line in reversed(lines):
-                    if "[RUN]" in line and f"date={date_str}" in line:
-                        for key in ("status", "ok", "fail", "yellow"):
-                            m = re.search(rf"\b{key}=(\S+)", line)
-                            if m:
-                                rec[key] = m.group(1)
-                        break
-                for line in lines:
-                    if "[OUTPUT]" in line:
-                        p = line.split("[OUTPUT]", 1)[-1].strip()
-                        if p:
-                            output_files.append(p)
-                output_files = list(dict.fromkeys(output_files))
         except Exception as e:
-            summary = f"无法读取日志汇总: {e}"
+            summary = f"无法读取配置: {e}"
+        if cfg is not None:
+            try:
+                log_path = cfg.log_dir / f"ly-oa_{date_str.replace('-', '')}.log"
+                if log_path.exists():
+                    lines = read_run_log_lines(log_path, offset)
+                    for line in reversed(lines):
+                        if "总计:" in line:
+                            summary = line.strip()
+                            break
+                    if not summary and lines:
+                        summary = lines[-1].strip()
+                    for line in reversed(lines):
+                        if "[RUN]" in line and f"date={date_str}" in line:
+                            for key in ("status", "ok", "fail", "yellow"):
+                                m = re.search(rf"\b{key}=(\S+)", line)
+                                if m:
+                                    rec[key] = m.group(1)
+                            break
+                    for line in lines:
+                        if "[OUTPUT]" in line:
+                            p = line.split("[OUTPUT]", 1)[-1].strip()
+                            if p:
+                                output_files.append(p)
+                    output_files = list(dict.fromkeys(output_files))
+            except Exception as e:
+                summary = f"无法读取日志汇总: {e}"
+
+            # 日志是数据而非可执行入口:只允许自动打开数据源目录内的 .xlsx
+            allowed = self._input_roots()
+            safe_outputs = []
+            for p in output_files:
+                try:
+                    safe_outputs.append(str(validate_output_path(p, allowed)))
+                except ValueError:
+                    continue
+            output_files = safe_outputs
 
         label, kind = run_outcome(rec, self._run_exit_codes.get(date_str))
         msg_kind = {"ok": "success", "warn": "warning",
@@ -2833,7 +2849,7 @@ class ConfigApp:
         elif kind == "error":
             notify("ly-OA 执行失败", f"{date_str}\n{summary or '请查看运行日志'}", duration="long")
         opened = 0
-        if cfg.auto_open_excel:
+        if cfg is not None and cfg.auto_open_excel:
             for p in output_files:
                 try:
                     if Path(p).exists():
