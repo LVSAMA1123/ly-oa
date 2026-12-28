@@ -1654,31 +1654,51 @@ class ConfigApp:
     # ------------------------------------------------------------------
     # 照片按日期归档:OCR 识别照片画面内的业务日期 -> 建日期文件夹 -> 移入对应照片
     # ------------------------------------------------------------------
-    @staticmethod
-    def _organize_profiles() -> list:
-        """加载车间版式,用于从收料单画面定位检毛/检皮时间等日期字段."""
-        from .workshop import DEFAULT_PROFILE, WorkshopProfile
-        out = []
-        wdir = base_dir() / "workshops"
-        if wdir.exists():
-            for f in sorted(wdir.glob("*.json")):
-                if f.stem.startswith("示例"):
-                    continue
-                try:
-                    out.append(WorkshopProfile(json.loads(f.read_text(encoding="utf-8"))))
-                except Exception:
-                    pass
-        out.append(WorkshopProfile(DEFAULT_PROFILE))
-        return out
-
     _photo_date_cache: dict[tuple, date | None] = {}
     _photo_cache_lock = threading.Lock()
 
+    # 汇总表截图里的日期写法:12.22 / 12. 22 / 12月22日 / 2026年12月22日 / 20261222
+    _PH_DOT = re.compile(r"(?<!\d)(\d{1,2})\s*[.、/\-]\s*(\d{1,2})(?!\d)")
+    _PH_CN = re.compile(r"(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+    _PH_YMD = re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)")
+    _PH_FILE_YEAR = re.compile(r"(20\d{2})\d{4}")
+
+    @classmethod
+    def _vote_photo_date(cls, texts: list[str], default_year: int) -> date | None:
+        """从整图 OCR 文本里找日报表格日期,多行投票取主日期.
+
+        一张截图是一张日报表,每行都有「月.日」;少数票一律不采纳,
+        避免把重量(25.36)、时间(8:05)之类数字误当成日期。
+        """
+        votes: dict[tuple[int, int, int], int] = {}
+
+        def add(y: int, m: int, d: int, w: int = 1) -> None:
+            if 1 <= m <= 12 and 1 <= d <= 31 and 2000 <= y <= 2100:
+                votes[(y, m, d)] = votes.get((y, m, d), 0) + w
+
+        for t in texts:
+            for p in cls._PH_CN.finditer(t):
+                add(int(p[1]), int(p[2]), int(p[3]), 2)
+            for p in cls._PH_YMD.finditer(t):
+                add(int(p[1]), int(p[2]), int(p[3]), 2)
+            for p in cls._PH_DOT.finditer(t):
+                add(default_year, int(p[1]), int(p[2]))
+        if not votes:
+            return None
+        (y, m, d), n = max(votes.items(), key=lambda kv: kv[1])
+        if n < 3:
+            return None
+        try:
+            return date(y, m, d)
+        except ValueError:
+            return None
+
     @classmethod
     def _photo_date_from_content(cls, path: Path) -> date | None:
-        """按照片画面内容识别单据日期(检毛/检皮时间或编号中的时间戳).
+        """按画面内容识别日报表格日期:整图 OCR + 多行日期投票.
 
-        完全不采信文件名日期与 EXIF,避免照片传输/保存日期与单据日期不一致造成错放。
+        这些照片是日报汇总表截图,不是单张收料单,不能套用收料单版式的
+        「装车日期」(那样只会得到"日期按今天"兜底或编号里的乱值)。
         结果按 路径+修改时间+大小 缓存,避免重复点整理时反复跑 OCR。
         """
         if not _HAS_PIL:
@@ -1693,52 +1713,24 @@ class ConfigApp:
                 return cls._photo_date_cache[key]
         result = None
         try:
-            from types import SimpleNamespace
             from .image_io import imread
-            from .main import _good_enough, _score_result, _try_orientation
+            from .ocr import get_engine
             from .preprocess import preprocess_image
 
             img = imread(path)
-            if img is None:
-                return None
-            base = preprocess_image(img)
-            try:
-                cfg = Config.load()
-            except Exception:
-                cfg = SimpleNamespace(confidence_threshold=0.85, default_driver_name="")
-            tpath = base_dir() / "template.json"
-            try:
-                template = json.loads(tpath.read_text(encoding="utf-8"))
-            except Exception:
-                template = {}
-            profiles = cls._organize_profiles()
-            best: tuple[float, date] | None = None
-            for angle in (0, 90, 180, 270):
-                for profile in profiles:
-                    pr = _try_orientation(base, angle, cfg, template, profile, None)
-                    dt = pr.record.装车日期
-                    ok_date = bool(dt and 2000 <= dt.year <= 2100)
-                    if ok_date:
-                        score = _score_result(pr)
-                        if best is None or score > best[0]:
-                            best = (score, dt.date())
-                    if ok_date and _good_enough(pr):
-                        result = dt.date()
-                        break
-                if result is not None or best is not None:
-                    result = result or best[1]
-                    break
+            if img is not None:
+                base = preprocess_image(img)
+                res, _ = get_engine()(base)
+                texts = [str(r[1]).strip() for r in (res or [])
+                         if str(r[1]).strip()]
+                m = cls._PH_FILE_YEAR.search(path.name)
+                year = int(m[1]) if m else date.today().year
+                result = cls._vote_photo_date(texts, year)
         except Exception:
             result = None
         with cls._photo_cache_lock:
             cls._photo_date_cache[key] = result
         return result
-
-    @classmethod
-    def _photo_date(cls, path: Path) -> tuple[date | None, str]:
-        """只按照片画面内容识别日期;识别不出时返回 None,不用文件名猜测。"""
-        d = cls._photo_date_from_content(path)
-        return (d, "图像日期") if d else (None, "")
 
     def _organize_root(self) -> Path | None:
         """取当前选中的自选根文件夹(选中子目录时自动回到所属根目录)."""
@@ -1836,7 +1828,7 @@ class ConfigApp:
                                           hover_bg=RoundedButton._darken(T.PRIMARY))
         title = "照片整理已取消" if cancelled else "照片整理完成"
         lines = [f"根目录: {root}",
-                 "日期来源: 照片画面内的收料单日期(不采信文件名/EXIF)",
+                 "日期来源: 画面内日报表格日期(整图 OCR 多行投票,不采信文件名/EXIF)",
                  f"本次扫描根目录散放照片 {total} 张 | 已整理归位 {len(changed)} 张 | 本来就正确 {ok} 张"
                  f" | 画面日期未识别 {len(unknown)} 张 | 失败 {len(failed)} 张"]
         if cancelled:
@@ -1856,7 +1848,7 @@ class ConfigApp:
             lines.append("【移动失败】" + "\n  ".join(failed[:15]))
         dlg = AppDialog(self.root, title,
                         kind="warning" if (failed or cancelled) else "success", width=660)
-        dlg.set_subtitle("按收料单画面日期修正文件名并归入对应日期文件夹")
+        dlg.set_subtitle("按画面内日报日期修正文件名并归入对应日期文件夹")
         dlg.add_scroll_text("\n".join(lines), height=14)
         dlg.add_button("关闭", dlg.close, primary=True, width=88)
         dlg.show()
