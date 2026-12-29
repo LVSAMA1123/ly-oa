@@ -4,18 +4,20 @@ from __future__ import annotations
 import os
 
 # 优化 B:限制单次 OCR 的线程数,避免并行时线程池过度抢占。
-# 注意:RapidOCR 的 onnxruntime 会话默认 intra_op_num_threads=-1(用满所有核),
-# 并发跑多张图时反而会互相抢占、吞吐下降;这里固定为 2 线程/次,
-# 配合 config.ini 的 workers(并行张数)把多核吃满,整体更快。
-os.environ.setdefault("OMP_NUM_THREADS", "2")
-os.environ.setdefault("MKL_NUM_THREADS", "2")
+# RapidOCR 的 onnxruntime 会话默认 intra_op_num_threads=-1(用满所有核),
+# 并发跑多张图时会互相抢占;按 CPU 核数自适应(最多 2 线程/次),
+# 小核机器降到 1,配合 config.ini 的 workers(并行张数)减少超订阅。
+_CPU_COUNT = os.cpu_count() or 2
+_INTRA_THREADS = max(1, min(2, (_CPU_COUNT + 1) // 2))
+os.environ.setdefault("OMP_NUM_THREADS", str(_INTRA_THREADS))
+os.environ.setdefault("MKL_NUM_THREADS", str(_INTRA_THREADS))
 
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 
 # OpenCV 内部的 Hough/Canny/resize 也默认用满所有核,并行时同样会抢占。
 import cv2
-cv2.setNumThreads(2)
+cv2.setNumThreads(_INTRA_THREADS)
 
 
 from collections import OrderedDict
@@ -24,8 +26,15 @@ from typing import Callable
 
 
 def _default_factory(box_thresh: float):
-    return RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1,
+    return RapidOCR(intra_op_num_threads=_INTRA_THREADS, inter_op_num_threads=1,
                     box_thresh=box_thresh)
+
+
+def recommended_workers(configured: int | None = None) -> int:
+    """按 CPU 核数给出并行张数上限；configured 为 None 时使用默认 8。"""
+    cpu = os.cpu_count() or 1
+    want = 8 if configured is None else max(1, int(configured))
+    return max(1, min(want, cpu))
 
 
 class EngineCache:

@@ -25,7 +25,7 @@ from .image_io import imread
 from .locate import extract_fields
 from .log import log_error, log_image, log_output, log_run
 from .notify import notify
-from .ocr import recognize_cells, warmup_engines
+from .ocr import recognize_cells, recommended_workers, warmup_engines
 from .preprocess import preprocess_image, rotate_image
 from .template import crop_cells, load_template
 from .validate import (
@@ -259,9 +259,12 @@ def _find_date_dirs(cfg: Config, target: date) -> list[Path]:
 
 def _n_workers(cfg: Config) -> int:
     """并行 OCR 线程数:取 config 值,并限制到 [1, CPU 核数] 区间."""
-    want = int(getattr(cfg, "workers", 6) or 6)
+    want = max(1, int(getattr(cfg, "workers", 6) or 6))
     cpu = os.cpu_count() or 1
-    return max(1, min(want, cpu))
+    nw = recommended_workers(want)
+    if want > cpu:
+        log_error(cfg.log_file, f"workers={want} 超过 CPU 核数 {cpu}，实际使用 {nw}")
+    return nw
 
 
 _PREPROCESS_BATCH = 24  # 单批驻留内存的预处理图像上限，控制大批量 OCR 内存峰值

@@ -22,7 +22,8 @@ from tkinter.scrolledtext import ScrolledText
 
 from .config import Config, base_dir, validate_ocr_params
 from .gui_helpers import (
-    _BoundedCache, log_files_signature, parse_all_runs, same_photo_content,
+    _BoundedCache, file_sha256, log_files_signature, parse_all_runs,
+    same_photo_content,
 )
 from .notify import notify
 from .safe_io import (
@@ -1835,9 +1836,10 @@ class ConfigApp:
         if not _HAS_PIL:
             return []
         try:
-            st = path.stat()
-            key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+            key = file_sha256(path)
         except OSError:
+            return []
+        if not key:
             return []
         cached, hit = cls._photo_date_cache.lookup(key)
         if hit:
@@ -2088,6 +2090,11 @@ class ConfigApp:
         # 阶段1:并行 OCR(与 main.py 一样共享 get_engine),分批提交以便及时取消
         dates_map: dict[Path, list[date]] = {}
         nw = max(1, min(8, os.cpu_count() or 4))
+        try:
+            from .ocr import recommended_workers
+            nw = recommended_workers()
+        except Exception:
+            pass
         done = 0
         it = iter(photos)
         with ThreadPoolExecutor(max_workers=nw) as ex:

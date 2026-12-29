@@ -65,6 +65,21 @@ def parse_all_runs(log_files) -> list[dict]:
                   reverse=True)
 
 
+def file_sha256(path: Path, chunk_size: int = 1 << 20) -> str | None:
+    """流式计算文件内容 SHA-256（hex）；文件不可读时返回 None。"""
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
 def same_photo_content(a: Path, b: Path, chunk_size: int = 1 << 20) -> bool:
     """逐块 SHA-256 比对两张照片内容是否一致（先比大小快速排除）。
 

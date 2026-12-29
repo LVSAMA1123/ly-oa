@@ -112,6 +112,9 @@ class TestOrientationPipeline(unittest.TestCase):
         # 各图片首次达到 _good_enough 的角度；None 表示四个方向都不够好
         self.good_at = {1: 0, 2: 180, 3: None, 4: 90}
 
+    def tearDown(self):
+        self.tmp.cleanup()
+
     def _fake_orientation(self, base, angle, cfg, template, profile, target_date=None):
         idx = base
         with self.lock:
