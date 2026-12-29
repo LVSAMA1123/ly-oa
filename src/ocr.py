@@ -93,7 +93,7 @@ def recognize_cells(cells: dict[str, np.ndarray],
     若字段无识别结果,返回 ("", 0.0).同格子内多段文字合并(从左到右拼接),
     取整体置信度(各段平均).
     """
-    engine = get_engine()
+    engine = get_engine(box_thresh)
     out: dict[str, tuple[str, float]] = {}
     for name, crop in cells.items():
         if crop is None or crop.size == 0:

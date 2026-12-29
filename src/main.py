@@ -278,82 +278,89 @@ def _process_chunk(chunk: list[Path], target_date: date, cfg: Config,
         img = imread(p)
         return None if img is None else preprocess_image(img)
 
+    nw = max(1, int(nw))
+    # 单批内复用一个线程池，避免加载/0°/多角度各阶段反复起停线程
+    executor = ThreadPoolExecutor(max_workers=nw) if nw > 1 else None
     loaded: dict[Path, np.ndarray | None] = {}
-    if nw > 1 and len(chunk) > 1:
-        with ThreadPoolExecutor(max_workers=nw) as ex:
-            for p, img in zip(chunk, ex.map(_load_one, chunk)):
+    first: dict[Path, ParseResult] = {}
+    second: dict[Path, dict[int, ParseResult]] = {}
+    try:
+        # 读图 + 一次性预处理(尺寸归一/去倾斜/增强);并行摊薄大图解码与 Hough 耗时,
+        # 并让内存里只保留归一化后的小图。读失败单独记日志。
+        def _load_one(p: Path) -> np.ndarray | None:
+            img = imread(p)
+            return None if img is None else preprocess_image(img)
+
+        if executor is not None:
+            for p, img in zip(chunk, executor.map(_load_one, chunk)):
                 loaded[p] = img
                 if img is None:
                     log_image(cfg.log_file, p.name, "FAIL", "读图失败")
-    else:
-        for p in chunk:
-            img = _load_one(p)
-            loaded[p] = img
-            if img is None:
-                log_image(cfg.log_file, p.name, "FAIL", "读图失败")
-
-    ok_imgs = [p for p in chunk if loaded[p] is not None]
-
-    # 第一波:所有图片 0°
-    def _orient0(p: Path) -> tuple[Path, ParseResult]:
-        return p, _try_orientation(loaded[p], 0, cfg, template, profile, target_date)
-
-    first: dict[Path, ParseResult] = {}
-    if nw > 1 and ok_imgs:
-        with ThreadPoolExecutor(max_workers=nw) as ex:
-            for p, pr in ex.map(_orient0, ok_imgs):
-                first[p] = pr
-    else:
-        for p in ok_imgs:
-            first[p] = _orient0(p)[1]
-
-    # 第二波:逐角度 90 → 180 → 270 并行,每张图一旦结果已完整无误就停止后续角度,
-    # 相比"一律跑满 3 个方向"通常可再省 1/3~2/3 的难图 OCR 次数。
-    pending = [p for p in ok_imgs if not _good_enough(first[p])]
-    second: dict[Path, dict[int, ParseResult]] = {p: {} for p in pending}
-
-    def _orient(pa: tuple[Path, int]) -> tuple[Path, int, ParseResult]:
-        p, ang = pa
-        return p, ang, _try_orientation(loaded[p], ang, cfg, template, profile, target_date)
-
-    for ang in (90, 180, 270):
-        if not pending:
-            break
-        ang_tasks = [(p, ang) for p in pending]
-        if nw > 1 and len(ang_tasks) > 1:
-            with ThreadPoolExecutor(max_workers=nw) as ex:
-                got = list(ex.map(_orient, ang_tasks))
         else:
-            got = [_orient(t) for t in ang_tasks]
-        still_bad = []
-        for p, a, pr in got:
-            second[p][a] = pr
-            if not _good_enough(pr):
-                still_bad.append(p)
-        pending = still_bad
+            for p in chunk:
+                img = _load_one(p)
+                loaded[p] = img
+                if img is None:
+                    log_image(cfg.log_file, p.name, "FAIL", "读图失败")
 
-    # 汇总:每张选最优方向 + 收尾(日期兜底/打印)
-    results: list[tuple[Path, ParseResult | None]] = []
-    for p in chunk:
-        if loaded[p] is None:
-            results.append((p, None))
-            continue
-        best_pr = first[p]
-        best_angle = 0
-        best_score = _score_result(best_pr)
-        for ang, pr in second.get(p, {}).items():
-            sc = _score_result(pr)
-            if sc > best_score:
-                best_score, best_pr, best_angle = sc, pr, ang
-        # 跨角度字段择优:补齐最优角度漏检的车牌/时间/重量(带合理性校验)
-        best_pr = _merge_orientation_fields(
-            best_pr, [first[p]] + list(second.get(p, {}).values()),
-            cfg, profile, target_date)
-        results.append((p, _finalize(p, best_pr, best_angle, target_date, cfg)))
+        ok_imgs = [p for p in chunk if loaded[p] is not None]
 
-    loaded.clear()
-    first.clear()
-    second.clear()
+        # 第一波:所有图片 0°
+        def _orient0(p: Path) -> tuple[Path, ParseResult]:
+            return p, _try_orientation(loaded[p], 0, cfg, template, profile, target_date)
+
+        if executor is not None and ok_imgs:
+            for p, pr in executor.map(_orient0, ok_imgs):
+                first[p] = pr
+        else:
+            for p in ok_imgs:
+                first[p] = _orient0(p)[1]
+
+        # 第二波:每张难图独立按 90 → 180 → 270 尝试,当前角度结果已完整无误即停止。
+        # 不再按角度设置全局 barrier,单张慢图不会拖住同批其它图片。
+        pending = [p for p in ok_imgs if not _good_enough(first[p])]
+
+        def _orient_chain(p: Path) -> tuple[Path, dict[int, ParseResult]]:
+            got: dict[int, ParseResult] = {}
+            for ang in (90, 180, 270):
+                pr = _try_orientation(loaded[p], ang, cfg, template, profile, target_date)
+                got[ang] = pr
+                if _good_enough(pr):
+                    break
+            return p, got
+
+        if executor is not None and pending:
+            for p, got in executor.map(_orient_chain, pending):
+                second[p] = got
+        else:
+            for p in pending:
+                _, got = _orient_chain(p)
+                second[p] = got
+
+        # 汇总:每张选最优方向 + 收尾(日期兜底/打印)
+        results: list[tuple[Path, ParseResult | None]] = []
+        for p in chunk:
+            if loaded[p] is None:
+                results.append((p, None))
+                continue
+            best_pr = first[p]
+            best_angle = 0
+            best_score = _score_result(best_pr)
+            for ang, pr in second.get(p, {}).items():
+                sc = _score_result(pr)
+                if sc > best_score:
+                    best_score, best_pr, best_angle = sc, pr, ang
+            # 跨角度字段择优:补齐最优角度漏检的车牌/时间/重量(带合理性校验)
+            best_pr = _merge_orientation_fields(
+                best_pr, [first[p]] + list(second.get(p, {}).values()),
+                cfg, profile, target_date)
+            results.append((p, _finalize(p, best_pr, best_angle, target_date, cfg)))
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+        loaded.clear()
+        first.clear()
+        second.clear()
     return results
 
 

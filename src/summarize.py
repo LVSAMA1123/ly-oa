@@ -89,7 +89,9 @@ def _collect(input_roots: list[Path]) -> list[tuple[str, date, int, float]]:
     同一天同一车间若有多份日报(改名/重复生成),优先取文件名以车间名开头的,
     其次取修改时间最新的一份,避免重复累加.
     """
-    best: dict[tuple[str, date], tuple[int, float, int, float]] = {}
+    # 先按 (车间, 日期) 选出唯一候选日报，再只读选中的文件，
+    # 避免同日多份重复日报都被 load_workbook 解析后丢弃。
+    best: dict[tuple[str, date], tuple[tuple[int, float], Path]] = {}
     seen: set[Path] = set()
     for root in input_roots:
         if not root.exists():
@@ -101,14 +103,16 @@ def _collect(input_roots: list[Path]) -> list[tuple[str, date, int, float]]:
             day = _day_from_name(xlsx)
             if day is None:
                 continue
-            count, total_net = _read_daily(xlsx)
             key = (root.name, day)
-            prio = 1 if xlsx.name.startswith(root.name) else 0
-            mtime = xlsx.stat().st_mtime
+            rank = (1 if xlsx.name.startswith(root.name) else 0, xlsx.stat().st_mtime)
             old = best.get(key)
-            if old is None or (prio, mtime) > (old[0], old[1]):
-                best[key] = (prio, mtime, count, total_net)
-    return [(name, day, c, w) for (name, day), (_p, _m, c, w) in best.items()]
+            if old is None or rank > old[0]:
+                best[key] = (rank, xlsx)
+    out: list[tuple[str, date, int, float]] = []
+    for (name, day), (_, path) in best.items():
+        count, total_net = _read_daily(path)
+        out.append((name, day, count, total_net))
+    return out
 
 
 def _find_header_row(ws, limit: int = 20) -> int | None:
