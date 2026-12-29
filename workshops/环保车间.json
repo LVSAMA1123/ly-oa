@@ -1,5 +1,5 @@
 {
-  "_comment": "环保车间小票版式：字段标签与标准字段同名，编号带 XMG 前缀。use_template_fallback=false：全局 template.json 为另一版式，兜底裁剪会把相邻单元格文字(如'发货')灌进重量/净重列，实测关闭后错值减少；编号被公章遮挡属常态，编号字段不再触发标黄，由跨角度字段合并补齐其它字段。",
+  "_comment": "环保车间小票版式：字段标签与标准字段同名，编号带 XMG 前缀。use_template_fallback=false：全局 template.json 为另一版式，兜底裁剪会把相邻单元格文字(如'发货')灌进重量/净重列，实测关闭后错值减少；编号被公章遮挡属常态，编号字段不再触发标黄，由跨角度字段合并补齐其它字段。roi_fallback：标签被印章/光照漏检时，以同行的检毛/检皮时间行作锚点，按行距推算左侧数值列所属字段，避免误用全局 ROI。",
   "name": "环保车间",
   "aliases": {
     "编号": [
@@ -33,5 +33,18 @@
   ],
   "number_format": "xmg",
   "date_field": "编号",
-  "use_template_fallback": false
+  "use_template_fallback": false,
+  "roi_fallback": {
+    "mode": "row_grid",
+    "anchor_fields": ["检毛", "检皮"],
+    "default_row_h": 0.05,
+    "band_h": 0.85,
+    "x_range": [0.16, 0.44],
+    "rows": {
+      "车号": {"anchor": 0, "offset": -1.0},
+      "毛重": {"anchor": 0, "offset": 0.0},
+      "皮重": {"anchor": 1, "offset": 0.0},
+      "净重": {"anchor": 1, "offset": 1.4}
+    }
+  }
 }

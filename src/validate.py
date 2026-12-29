@@ -189,6 +189,10 @@ def _parse_no(s: str) -> str | None:
     return None
 
 
+# 「蒙」在印章/倾斜小票上的常见 OCR 误识首字；仅后缀严格符合蒙牌格式时才纠偏
+_PLATE_FIRST_CONFUSIONS = "紫深家豪像康唐"
+
+
 def _parse_plate(s: str) -> str | None:
     if not s:
         return None
@@ -205,6 +209,12 @@ def _parse_plate(s: str) -> str | None:
     m = re.search(r"(蒙[A-Z]\d{4,5}[A-Z]?)", s)
     if m:
         return m.group(1)
+    # 兜底3:「蒙」被误识为形近字(如 紫B15423D / 深B15852D),后缀严格匹配才归一
+    for pat in (rf"([{_PLATE_FIRST_CONFUSIONS}][A-Z]\d{{5}}[A-Z])",
+                rf"([{_PLATE_FIRST_CONFUSIONS}][A-Z]\d{{4,5}}[A-Z]?)"):
+        m = re.search(pat, s)
+        if m:
+            return "蒙" + m.group(1)[1:]
     return None
 
 
@@ -382,6 +392,29 @@ def parse_and_check(
         r.毛重_吨 = round(t + n, 2)
         yellow.pop(COL_毛重, None)
         w.append("毛重由 皮重+净重 推算")
+
+    # 单一离群值纠正：三项齐全但不自洽时，若仅有一种「两值推第三值」与读数冲突，
+    # 说明那一项为 OCR 误读（如 18640 实为 21900+26740=48640），按另两项纠正。
+    # 多种互推同时冲突时无法判定离群，保持标黄交人工核对。
+    if all(_sane(v) for v in (g, t, n)) and abs((g - t) - n) > 0.05:
+        fixes = []
+        if _sane(t + n) and abs((t + n) - g) > 0.05:
+            fixes.append(("毛重_吨", COL_毛重, round(t + n, 2), g, "毛重"))
+        if _sane(g - n) and abs((g - n) - t) > 0.05:
+            fixes.append(("皮重_吨", COL_皮重, round(g - n, 2), t, "皮重"))
+        if _sane(g - t) and abs((g - t) - n) > 0.05:
+            fixes.append(("净重_吨", COL_净重, round(g - t, 2), n, "净重"))
+        if len(fixes) == 1:
+            field_name, col, inferred, old, label = fixes[0]
+            setattr(r, field_name, inferred)
+            yellow.pop(col, None)
+            w.append(f"{label}离群({old}t)按另两项纠正为 {inferred}t")
+            if field_name == "毛重_吨":
+                g = inferred
+            elif field_name == "皮重_吨":
+                t = inferred
+            else:
+                n = inferred
 
     # 一致性校验: 净重 ≈ 毛重 - 皮重(允许 50kg 误差)
     weights_ok = False

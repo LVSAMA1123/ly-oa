@@ -7,6 +7,8 @@ label 锚定对这两个结构性问题免疫。template.json 裁剪降级为 la
 """
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 from .ocr import get_engine
@@ -41,8 +43,89 @@ def _props(box) -> dict:
     ys = [p[1] for p in box]
     return {
         "x0": min(xs), "x1": max(xs),
+        "xc": (min(xs) + max(xs)) / 2.0,
         "yc": sum(ys) / len(ys), "h": max(ys) - min(ys),
     }
+
+
+_TIME_TEXT_RE = re.compile(r"(20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}:\d{2})")
+_TIME_NOISE_CHARS = "编号车号毛重皮重净重检收发司磅打印材料"
+_PLATE_LIKE_RE = re.compile(r"[A-Z]\d{4,5}[A-Z]?")
+
+
+def _is_time_item(it: dict) -> bool:
+    """识别小票右侧的检毛/检皮时间行框，作为 ROI 兜底的行锚点。"""
+    t = it["text"]
+    if any(ch in t for ch in _TIME_NOISE_CHARS):
+        return False
+    return bool(_TIME_TEXT_RE.search(t))
+
+
+def roi_row_targets(roi: dict, anchors: list[dict], H: int) -> tuple[dict[str, float], float]:
+    """按检毛/检皮时间行锚点与行距 h 计算各字段行中心的绝对 y。
+
+    返回 ({字段名: 目标 y}, 行距 h)。anchors 按 y 升序排列（检毛在前、检皮在后）。
+    """
+    default_h = H * float(roi.get("default_row_h", 0.05))
+    if anchors:
+        ys = sorted(float(a["yc"]) for a in anchors[:2])
+        h = (ys[1] - ys[0]) if len(ys) >= 2 and ys[1] > ys[0] else default_h
+        h = max(h, 1.0)
+        base_y = ys[0]
+    else:
+        h = max(default_h, 1.0)
+        base_y = H * 0.5
+    targets: dict[str, float] = {}
+    for name, spec in (roi.get("rows") or {}).items():
+        idx = int(spec.get("anchor", 0))
+        ay = sorted(float(a["yc"]) for a in anchors[:2])[idx] if idx < len(anchors) else base_y
+        targets[name] = ay + float(spec.get("offset", 0.0)) * h
+    return targets, h
+
+
+def _roi_candidate_score(field: str, text: str) -> int:
+    """同一步带内多个 OCR 框的结构匹配度：2=强匹配，1=弱匹配，0=排除。"""
+    if not text:
+        return 0
+    if field in ("毛重", "皮重", "净重"):
+        m = re.search(r"\d{5}", text.replace(",", ""))
+        if m and 15000 <= int(m.group()) <= 55000:
+            return 2
+        return 1 if re.search(r"\d{4,6}", text) else 0
+    if field == "车号":
+        return 2 if _PLATE_LIKE_RE.search(text.upper().replace(" ", "")) else (
+            1 if re.search(r"\d{4,}", text) else 0)
+    return 0
+
+
+def _roi_fallback_extract(items: list[dict], out: dict,
+                          profile: WorkshopProfile, H: int, W: int) -> None:
+    """标签漏检时，按车间专属 ROI 行网格从左侧数值列补齐缺失字段。"""
+    roi = getattr(profile, "roi_fallback", None)
+    if not roi or roi.get("mode") != "row_grid":
+        return
+    anchors = sorted((it for it in items if _is_time_item(it)), key=lambda it: it["yc"])
+    if not anchors:
+        return
+    targets, h = roi_row_targets(roi, anchors, H)
+    band = float(roi.get("band_h", 0.85)) * h
+    x0r, x1r = roi.get("x_range", [0.16, 0.44])
+    for name, target_y in targets.items():
+        if out.get(name, ("", 0.0))[0].strip():
+            continue
+        cands: list[tuple[int, float, str]] = []
+        for it in items:
+            text = it["text"].strip()
+            if not text or abs(it["yc"] - target_y) > band:
+                continue
+            if not (x0r * W <= it["xc"] <= x1r * W):
+                continue
+            sc = _roi_candidate_score(name, text)
+            if sc > 0:
+                cands.append((sc, float(it["conf"]), text))
+        if cands:
+            cands.sort(key=lambda t: (t[0], t[1]), reverse=True)
+            out[name] = (cands[0][2], cands[0][1])
 
 
 def extract_fields(img: np.ndarray,
@@ -132,4 +215,7 @@ def extract_fields(img: np.ndarray,
         text = " ".join(parts)
         conf = sum(v["conf"] for v in vals) / len(vals) if vals else li["conf"]
         out[std_name] = (text, float(conf))
+
+    # 印章/光照导致标签漏检时，用车间专属 ROI 行网格补齐左侧数值列
+    _roi_fallback_extract(items, out, profile, img.shape[0], img.shape[1])
     return out

@@ -29,6 +29,9 @@ from .ocr import recognize_cells, recommended_workers, warmup_engines
 from .preprocess import preprocess_image, rotate_image
 from .template import crop_cells, load_template
 from .validate import (
+    COL_毛重,
+    COL_皮重,
+    COL_净重,
     COL_装车时间,
     ParseResult,
     Record,
@@ -166,19 +169,35 @@ def _finalize(image_path: Path, best_pr: ParseResult, best_angle: int,
     return best_pr
 
 
+def _yellow_detail(yellow_marks: dict[str, str]) -> str:
+    """把标黄列与原因拼成可读明细，写入 YELLOW 日志便于直接定位问题字段。"""
+    return "; ".join(f"{col}:{why}" for col, why in yellow_marks.items())
+
+
+_WEIGHT_KEYS = ("毛重", "皮重", "净重")
+_WEIGHT_COLS = {"毛重": COL_毛重, "皮重": COL_皮重, "净重": COL_净重}
+_CHECK_TO_WEIGHT = {"检毛": "毛重", "检皮": "皮重"}
+
+
+def _is_kg_weight(text: str) -> bool:
+    n = _norm_num(text)
+    return n is not None and 15000 <= n <= 55000
+
+
 def _field_trustworthy(field: str, text: str, conf: float) -> bool:
     """判断某字段的 OCR 候选是否可信(能解析 + 数值/格式在合理范围).
 
     用于跨角度择优:只有可信候选才允许补进最优角度的结果,避免把别的
     方向读到的印章碎片、隔壁单元格文字当成有效值。
+    旋转 180° 后环保车间小票的「检毛/检皮」标签右侧对应 kg 重量而非时间，
+    因此这两个字段同时接受合法时间或 15~55 吨的 kg 整数。
     """
     if not text or conf < 0.45:
         return False
-    if field in ("毛重", "皮重", "净重"):
-        n = _norm_num(text)
-        return n is not None and 15000 <= n <= 55000
+    if field in _WEIGHT_KEYS:
+        return _is_kg_weight(text)
     if field in ("检毛", "检皮"):
-        return bool(_parse_dt(text) or _parse_time_only(text))
+        return bool(_parse_dt(text) or _parse_time_only(text) or _is_kg_weight(text))
     if field == "车号":
         return bool(_parse_plate(text))
     if field == "编号":
@@ -192,8 +211,8 @@ def _merge_orientation_fields(best_pr: ParseResult,
                               target_date: date | None) -> ParseResult:
     """以最优角度为底,用其它角度的可信候选补齐缺失/不合理字段,再重新校验.
 
-    只补「当前角度没有或不合理」的字段,且仅当合并后评分不下降才采用,
-    保证不会把已正确的结果改坏。
+    只补「当前角度没有或不合理」的字段；「检毛/检皮」读到的 kg 重量映射为
+    「毛重/皮重」候选，且重量候选需通过一致性筛选，避免旋转错位的数字写入日报。
     """
     raw = dict(best_pr.raw_fields or {})
     if not raw:
@@ -201,22 +220,90 @@ def _merge_orientation_fields(best_pr: ParseResult,
     cands: dict[str, list[tuple[str, float]]] = {}
     for pr in angle_results:
         for k, v in (pr.raw_fields or {}).items():
-            if _field_trustworthy(k, v[0], v[1]):
+            if not _field_trustworthy(k, v[0], v[1]):
+                continue
+            mapped = _CHECK_TO_WEIGHT.get(k)
+            if mapped and _is_kg_weight(v[0]):
+                # 旋转后「检毛/检皮」读到的是重量，映射到对应重量字段而不污染时间字段
+                cands.setdefault(mapped, []).append(v)
+            else:
                 cands.setdefault(k, []).append(v)
-    changed = False
+
+    need: dict[str, list[tuple[str, float]]] = {}
     for k, vs in cands.items():
         cur = raw.get(k, ("", 0.0))
-        if not _field_trustworthy(k, cur[0], cur[1]):
-            raw[k] = max(vs, key=lambda x: x[1])
-            changed = True
-    if not changed:
+        if _field_trustworthy(k, cur[0], cur[1]):
+            continue
+        seen: set[str] = set()
+        uniq: list[tuple[str, float]] = []
+        for v in sorted(vs, key=lambda x: -x[1]):
+            if v[0] not in seen:
+                seen.add(v[0])
+                uniq.append(v)
+        need[k] = uniq[:3]
+    if not need:
         return best_pr
-    merged = parse_and_check(raw, cfg.confidence_threshold,
-                             cfg.default_driver_name, profile=profile,
-                             target_date=target_date)
-    if _score_result(merged) >= _score_result(best_pr):
-        return merged
-    return best_pr
+
+    # 非重量字段沿用最高置信度补齐
+    trial = dict(raw)
+    for k, vs in need.items():
+        if k not in _WEIGHT_KEYS:
+            trial[k] = vs[0]
+
+    def _sane_t(v) -> bool:
+        return v is not None and 15 <= v <= 55
+
+    def _weights_consistent(pr: ParseResult) -> bool:
+        """三项重量须自洽，或仅缺一项且另两项能互推出合法值，防止错位数字写入。"""
+        g, t, n = pr.record.毛重_吨, pr.record.皮重_吨, pr.record.净重_吨
+        if sum(_sane_t(v) for v in (g, t, n)) < 2:
+            return False
+        if all(_sane_t(v) for v in (g, t, n)):
+            return abs((g - t) - n) <= 0.05
+        if _sane_t(g) and _sane_t(t):
+            return _sane_t(g - t)
+        if _sane_t(g) and _sane_t(n):
+            return _sane_t(g - n)
+        return _sane_t(t + n)
+
+    def _cand_key(pr: ParseResult) -> tuple:
+        return (0 if _weights_consistent(pr) else -1,
+                _score_result(pr), -len(pr.yellow_marks))
+
+    base_ok = _weights_consistent(best_pr)
+    w_need = {k: vs for k, vs in need.items() if k in _WEIGHT_KEYS}
+    if not w_need:
+        merged = parse_and_check(trial, cfg.confidence_threshold,
+                                 cfg.default_driver_name, profile=profile,
+                                 target_date=target_date)
+        return merged if _cand_key(merged) > _cand_key(best_pr) else best_pr
+
+    # 重量字段小范围枚举，优先选三项自洽且评分最高的组合
+    combos = [dict(trial)]
+    for k in _WEIGHT_KEYS:
+        opts = w_need.get(k, [])
+        if not opts:
+            continue
+        nxt = []
+        for base in combos:
+            for v in opts:
+                c = dict(base)
+                c[k] = v
+                nxt.append(c)
+        combos = nxt[:40]
+    best = best_pr
+    best_key = _cand_key(best_pr)
+    for c in combos:
+        merged = parse_and_check(c, cfg.confidence_threshold,
+                                 cfg.default_driver_name, profile=profile,
+                                 target_date=target_date)
+        if not base_ok and not _weights_consistent(merged):
+            # 基线本身没有可互证的两项重量时，只允许引入能自证的组合
+            continue
+        key = _cand_key(merged)
+        if key > best_key:
+            best_key, best = key, merged
+    return best
 
 
 def process_one(image_path: Path, cfg: Config, template: dict,
@@ -398,7 +485,8 @@ def _run_batch(images: list[Path], target_date: date, cfg: Config,
                     log_error(cfg.log_file, f"{img_path.name}: {w}")
             if pr.yellow_marks:
                 log_image(cfg.log_file, img_path.name, "YELLOW",
-                          "字段需人工核对,请点备注照片超链接查看原图")
+                          f"字段需人工核对[{_yellow_detail(pr.yellow_marks)}],"
+                          "请点备注照片超链接查看原图")
             else:
                 log_image(cfg.log_file, img_path.name, "OK",
                           f"车牌={pr.record.车牌号} 毛={pr.record.毛重_吨} "
