@@ -208,5 +208,5 @@ python -m unittest discover -s tests -v
 
 ## 相关文档
 
-- [`使用说明.txt`](使用说明.txt)：面向车间操作人员的分步使用说明与常见问题
-- [`CHANGELOG.md`](CHANGELOG.md)：功能变更与版本历史
+- [使用说明.txt](https://github.com/LVSAMA1123/ly-oa/blob/main/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.txt)：面向车间操作人员的分步使用说明与常见问题
+- [CHANGELOG.md](https://github.com/LVSAMA1123/ly-oa/blob/main/CHANGELOG.md)：功能变更与版本历史
