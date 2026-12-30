@@ -119,15 +119,15 @@ def _parse_dt(s: str) -> datetime | None:
             return datetime.strptime(s, fmt)
         except ValueError:
             continue
-    # 兜底:取所有数字串
+    # 兜底:取所有数字串,首位必须是 4 位合理年份,避免把 29/1229 当成年份
     nums = re.findall(r"\d+", s)
-    if len(nums) >= 6:
+    if len(nums) >= 6 and len(nums[0]) == 4 and 2000 <= int(nums[0]) <= 2100:
         yy, mo, dd, hh, mi, ss = nums[:6]
         try:
             return datetime(int(yy), int(mo), int(dd), int(hh), int(mi), int(ss))
         except (ValueError, TypeError):
             pass
-    if len(nums) >= 5:
+    if len(nums) >= 5 and len(nums[0]) == 4 and 2000 <= int(nums[0]) <= 2100:
         yy, mo, dd, hh, mi = nums[:5]
         try:
             return datetime(int(yy), int(mo), int(dd), int(hh), int(mi), 0)
@@ -279,42 +279,70 @@ def parse_and_check(
         # 编号完整匹配 = 结构自证正确,低置信多为印章碎片拖低,不再标黄
         # (编号低置信同样只记 warning,不触发人工核对)
 
-    # 装车时间:固定优先从 检毛 取,取不到再用 检皮 兜底,与 date_field 解耦
-    time_fields = ["检毛", "检皮"]
-
-    record_time = time.min
-    time_conf = 0.0
-    time_field_used = ""
-    time_parsed_from = ""
-    parsed_full_dt: datetime | None = None
-    for fld in time_fields:
+    # 装车时间:固定优先从 检毛 取,取不到再用 检皮 兜底,与 date_field 解耦。
+    # 真实性约束(杜绝"日期胡乱填上"):
+    #   1) 完整日期必须与目录 target_date 一致,否则拒绝并标黄,不把跨日票据时间拼进当日;
+    #   2) 检毛/检皮时间跨度 >4h 视为 OCR 串字段,不得静默选一个;
+    #   3) 编号 XMG 时间戳兜底必须留 warning,便于日志追溯。
+    MAX_CHECK_GAP_SEC = 4 * 3600
+    time_cands: list[tuple[str, time, datetime | None, float, str]] = []
+    for fld in ("检毛", "检皮"):
         txt, conf = raw.get(fld, ("", 0.0))
         if not txt:
             continue
         dt = _parse_dt(txt)
         if dt is not None:
-            record_time = dt.time()
-            parsed_full_dt = dt
-            time_conf = conf
-            time_field_used = fld
-            time_parsed_from = txt
-            break
-        # 只有时间(如 09:34:12)时也接受
+            if target_date is not None and dt.date() != target_date:
+                w.append(f"{fld}日期({dt.date()})与目录日期({target_date})不符,已忽略")
+                yellow[COL_装车时间] = f"{fld}日期与目录不符"
+                continue
+            time_cands.append((fld, dt.time(), dt, conf, txt))
+            continue
+        # 只有时间(如 09:34:12)时也接受,后续与其他候选做自洽校验
         t_only = _parse_time_only(txt)
         if t_only is not None:
-            record_time = t_only
-            time_conf = conf
-            time_field_used = fld
-            time_parsed_from = txt
-            break
+            time_cands.append((fld, t_only, None, conf, txt))
 
-    # 兜底:检毛/检皮都没解析出时间时,用编号 XMG+年月日时分秒 中的完整时间戳
-    if time_field_used == "" and no_timestamp is not None:
-        record_time = no_timestamp.time()
-        parsed_full_dt = no_timestamp
-        time_field_used = "编号"
-        time_parsed_from = r.备注 or ""
-        time_conf = raw.get("编号", ("", 0.0))[1]
+    def _cand_dt(cand: tuple) -> datetime:
+        return cand[2] if cand[2] is not None else datetime.combine(
+            target_date or date.today(), cand[1])
+
+    chosen = None
+    time_conflict = False
+    if time_cands:
+        ordered = sorted(time_cands, key=lambda c: (0 if c[0] == "检毛" else 1, c[2] is None))
+        chosen = ordered[0]
+        for other in ordered[1:]:
+            if abs((_cand_dt(chosen) - _cand_dt(other)).total_seconds()) > MAX_CHECK_GAP_SEC:
+                if other[2] is not None and chosen[2] is None:
+                    w.append(f"{chosen[0]}时间({chosen[4]!r})与{other[0]}时间冲突,"
+                             f"采用带完整日期的{other[0]}")
+                    chosen = other
+                else:
+                    w.append(f"检毛/检皮时间冲突: {chosen[0]}={chosen[4]!r} "
+                             f"vs {other[0]}={other[4]!r}")
+                    yellow[COL_装车时间] = "检毛/检皮时间冲突,需人工核对"
+                    chosen = None
+                    time_conflict = True
+                    break
+
+    record_time = chosen[1] if chosen else time.min
+    parsed_full_dt = chosen[2] if chosen else None
+    time_conf = chosen[3] if chosen else 0.0
+    time_field_used = chosen[0] if chosen else ""
+    time_parsed_from = chosen[4] if chosen else ""
+
+    # 兜底:检毛/检皮都没解析出可信时间时,用编号 XMG+年月日时分秒 中的完整时间戳
+    if chosen is None and no_timestamp is not None and not time_conflict:
+        if target_date is not None and no_timestamp.date() != target_date:
+            w.append(f"编号日期({no_timestamp.date()})与目录日期({target_date})不符,已忽略")
+        else:
+            record_time = no_timestamp.time()
+            parsed_full_dt = no_timestamp
+            time_field_used = "编号"
+            time_parsed_from = r.备注 or ""
+            time_conf = raw.get("编号", ("", 0.0))[1]
+            w.append(f"装车时间取自编号时间戳(打印时间): {r.备注}")
 
     # 装车日期:优先用 target_date(输入目录日期);无 target_date 时从时间字段的完整日期推导
     if target_date is not None:
@@ -338,6 +366,8 @@ def parse_and_check(
     if jp is None:
         if jp_text:
             w.append(f"检皮时间解析失败: {jp_text!r}")
+    elif target_date is not None and jp.date() != target_date:
+        w.append(f"检皮日期({jp.date()})与目录日期({target_date})不符,已忽略")
     else:
         r.检皮时间 = jp
     if jp_conf < conf_threshold and jp_text:

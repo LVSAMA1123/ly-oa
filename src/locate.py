@@ -216,6 +216,9 @@ def extract_fields(img: np.ndarray,
         cands: list[dict] = []
         for alias in alias_list:
             cands.extend(it for it in items if alias in it["norm"])
+        if std_name not in ("检毛", "检皮"):
+            # 「毛重时间」「皮重时间」含「毛重/皮重」子串，不能当重量字段的标签框
+            cands = [it for it in cands if "时间" not in it["norm"]]
         if cands:
             def _residual_len(it: dict) -> int:
                 norm = it["norm"]

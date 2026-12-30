@@ -40,7 +40,7 @@ class _RoiHelpersTest(unittest.TestCase):
     def test_workshop_profile_loads_roi_fallback(self):
         p = load_profile("环保车间")
         self.assertEqual(p.roi_fallback.get("mode"), "row_grid")
-        self.assertEqual(p.roi_fallback["anchor_fields"], ["检毛", "检皮"])
+        self.assertNotIn("anchor_fields", p.roi_fallback)  # 锚点由 _is_time_item 动态判定
         self.assertIn("净重", p.roi_fallback["rows"])
         self.assertEqual(WorkshopProfile({}).roi_fallback, {})
 
