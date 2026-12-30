@@ -49,6 +49,7 @@ def _props(box) -> dict:
 
 
 _TIME_TEXT_RE = re.compile(r"(20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}:\d{2})")
+_TIME_ROW_RE = re.compile(r"(20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}|\d{2}:\d{2})")
 _TIME_NOISE_CHARS = "编号车号毛重皮重净重检收发司磅打印材料"
 _PLATE_LIKE_RE = re.compile(r"[A-Z]\d{4,5}[A-Z]?")
 
@@ -126,6 +127,63 @@ def _roi_fallback_extract(items: list[dict], out: dict,
         if cands:
             cands.sort(key=lambda t: (t[0], t[1]), reverse=True)
             out[name] = (cands[0][2], cands[0][1])
+
+
+def _time_row_fallback(img: np.ndarray, items: list[dict], out: dict,
+                       profile: WorkshopProfile) -> None:
+    """小字时间行整图漏检时，按锚点行距裁出单行细条单独识别。
+
+    整图检测器对过磅单底部的「毛重时间/皮重时间」小字容易整体漏检，
+    但把单行裁成细条后检测+识别可稳定召回（见 workshops/六车间.json）。
+    """
+    cfg = getattr(profile, "time_row_fallback", None)
+    if not cfg or cfg.get("mode") != "line_strip":
+        return
+    rows = cfg.get("rows") or {}
+    if all(out.get(name, ("", 0.0))[0].strip() for name in rows):
+        return
+    anchors = []
+    for label in cfg.get("anchor_labels") or ("发货", "收货"):
+        cands = [it for it in items if label in it["norm"]]
+        if cands:
+            anchors.append(min(cands, key=lambda it: it["yc"]))
+    anchors.sort(key=lambda it: it["yc"])
+    if len(anchors) < 2:
+        return
+    h = anchors[1]["yc"] - anchors[0]["yc"]
+    if h <= 1:
+        return
+    H, W = img.shape[:2]
+    x0r, x1r = cfg.get("x_range", [0.10, 0.80])
+    x0, x1 = max(0, int(x0r * W)), min(W, int(x1r * W))
+    line_h = max(int(round(h * float(cfg.get("line_h_ratio", 1.0)))), 8)
+    min_conf = float(cfg.get("min_conf", 0.55))
+    eng = get_engine(getattr(profile, "ocr_box_thresh", 0.5))
+    for name, spec in rows.items():
+        if out.get(name, ("", 0.0))[0].strip():
+            continue
+        idx = int(spec.get("anchor", 0))
+        if idx >= len(anchors):
+            continue
+        target_y = anchors[idx]["yc"] + float(spec.get("offset", 0.0)) * h
+        y0 = max(0, int(round(target_y - line_h / 2)))
+        y1 = min(H, y0 + line_h)
+        if y1 - y0 < 8 or x1 <= x0:
+            continue
+        res, _ = eng(img[y0:y1, x0:x1])
+        if not res:
+            continue
+        picked = [
+            (float(c), str(t).strip())
+            for _, t, c in sorted(res, key=lambda r: _props(r[0])["x0"])
+            if float(c) >= min_conf and re.search(r"\d", str(t))
+        ]
+        if not picked:
+            continue
+        text = " ".join(t for _, t in picked)
+        if not _TIME_ROW_RE.search(text):
+            continue
+        out[name] = (text, sum(c for c, _ in picked) / len(picked))
 
 
 def extract_fields(img: np.ndarray,
@@ -218,4 +276,6 @@ def extract_fields(img: np.ndarray,
 
     # 印章/光照导致标签漏检时，用车间专属 ROI 行网格补齐左侧数值列
     _roi_fallback_extract(items, out, profile, img.shape[0], img.shape[1])
+    # 小字时间行整图漏检时，按锚点行距裁单行细条补回检毛/检皮
+    _time_row_fallback(img, items, out, profile)
     return out

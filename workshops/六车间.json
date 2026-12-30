@@ -15,5 +15,16 @@
   "number_format": "xmg",
   "date_field": "检毛",
   "use_template_fallback": false,
-  "ocr_box_thresh": 0.3
+  "ocr_box_thresh": 0.3,
+  "time_row_fallback": {
+    "mode": "line_strip",
+    "anchor_labels": ["发货", "收货"],
+    "line_h_ratio": 1.0,
+    "x_range": [0.12, 0.78],
+    "min_conf": 0.55,
+    "rows": {
+      "检皮": {"anchor": 0, "offset": -2.0},
+      "检毛": {"anchor": 0, "offset": -1.0}
+    }
+  }
 }

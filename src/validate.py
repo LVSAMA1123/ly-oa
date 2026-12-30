@@ -75,11 +75,22 @@ def _norm_num(s: str) -> int | None:
     return int(nums[0])
 
 
+def _normalize_time_sep(s: str) -> str:
+    """统一 OCR 常见全角时间分隔符，避免时间被误判为无法解析。"""
+    return (s.replace("：", ":").replace("﹕", ":").replace("∶", ":")
+             .replace("。", "."))
+
+
 def _parse_dt(s: str) -> datetime | None:
     """从可能含 label 的字符串里解析完整日期时间."""
     if not s:
         return None
-    s = s.strip()
+    s = _normalize_time_sep(s.strip())
+    # 修复 "日期时间" 连写: 2026-12-2908:42:47 / 2026-12-291729:46 → 加空格
+    s = re.sub(r"(20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})(?=\d{2})", r"\1 ", s)
+    # 修复时间部分漏冒号: 15:4755 / 1729:46
+    s = re.sub(r"(?<!\d)(\d{2}):(\d{2})(\d{2})(?!\d)", r"\1:\2:\3", s)
+    s = re.sub(r"(?<!\d)(\d{2})(\d{2}):(\d{2})(?!\d)", r"\1:\2:\3", s)
     # 先修复 OCR 常见的 "日期时间" 连写: 2026-08-1209:05:04 -> 2026-08-12 09:05:04
     s = re.sub(r"(\d{4}-\d{2}-\d{2})(\d{2}:\d{2}:\d{2})", r"\1 \2", s)
     s = re.sub(r"(\d{4}-\d{2}-\d{2})(\d{2}:\d{2})", r"\1 \2", s)
@@ -126,31 +137,40 @@ def _parse_dt(s: str) -> datetime | None:
 
 
 def _parse_time_only(s: str) -> time | None:
-    """从字符串里只解析时间部分(如 09:34:12)."""
+    """从字符串里只解析时间部分(如 09:34:12).
+
+    必须先剥离日期片段再找时间，否则全角冒号导致 _parse_dt 失败时，
+    正则会把年份 '2026' 误读成 20:26 并静默覆盖正确的检皮时间。
+    """
     if not s:
         return None
-    s = s.strip()
+    s = _normalize_time_sep(s.strip())
+    # 剥离 YYYY-MM-DD / YYYY/MM/DD / YYYYMMDD 等日期片段（含紧跟日期的连写时间）
+    t = re.sub(r"20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}", " ", s)
+    t = re.sub(r"20\d{2}\d{4}", " ", t)
+    t = re.sub(r"\b20\d{2}\b", " ", t)
+    t = re.sub(r"\d{8,}", " ", t)
+    t = t.strip(" :.")
     for fmt in ("%H:%M:%S", "%H:%M"):
         try:
-            return datetime.strptime(s, fmt).time()
+            return datetime.strptime(t, fmt).time()
         except ValueError:
             continue
-    # OCR/残余常丢冒号: 先去掉可能混入的日期(8位以上连续数字),再找 HHMMSS / HHMM
-    t = re.sub(r"\d{8,}", "", s)
-    m = re.search(r"(\d{2}):?(\d{2}):?(\d{2})(?!\d)", t)
+    # OCR/残余常丢冒号: 在剔除日期后的片段里找 HHMMSS / HHMM
+    m = re.search(r"(?<!\d)(\d{2}):?(\d{2}):?(\d{2})(?!\d)", t)
     if m:
         try:
             return time(int(m[1]), int(m[2]), int(m[3]))
         except ValueError:
             pass
-    m = re.search(r"(\d{2}):?(\d{2})(?!\d)", t)
+    m = re.search(r"(?<!\d)(\d{2}):?(\d{2})(?!\d)", t)
     if m:
         try:
             return time(int(m[1]), int(m[2]), 0)
         except ValueError:
             pass
     # 兜底:取数字串
-    nums = re.findall(r"\d+", s)
+    nums = re.findall(r"\d+", t)
     if len(nums) >= 3:
         try:
             return time(int(nums[0]), int(nums[1]), int(nums[2]))

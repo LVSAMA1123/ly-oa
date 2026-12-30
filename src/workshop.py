@@ -39,6 +39,8 @@ class WorkshopProfile:
         self.use_template_fallback: bool = bool(data.get("use_template_fallback", True))
         # 车间专属 ROI 兜底配置：标签漏检时按锚点行网格取左侧数值列（见 locate.py）
         self.roi_fallback: dict = data.get("roi_fallback") or {}
+        # 时间行细条兜底配置：整图检测漏掉小字时间行时，按锚点行距裁单行再识别
+        self.time_row_fallback: dict = data.get("time_row_fallback") or {}
 
     def labels(self) -> tuple[str, ...]:
         return tuple(self.aliases.keys())
