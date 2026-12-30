@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from copy import copy
 from datetime import datetime
 from pathlib import Path
 from itertools import combinations
@@ -120,11 +121,11 @@ def create_daily_xlsx(
     """每天新建一个 xlsx.
 
     1. 从参考模板原子生成目标文件(包含样式 + 表头 + 总行结构)
-    2. 清掉参考里 row 3+ 的数据(但保留 row 1/2 表头和最后总行)
-    3. 写入 records 到 row 3 开始
-    4. 备注列写入安全的编号文本 + 本地照片超链接
-    5. 更新总行的 SUM 公式
-    6. 按车间名更新标题(A1)
+    2. 裁剪模板多放的空白数据行,使合计行紧跟最后一条记录(不足时扩容并补样式)
+    3. 清掉参考里 row 3+ 的数据(但保留 row 1/2 表头和最后总行)
+    4. 写入 records 到 row 3 开始
+    5. 备注列写入安全的编号文本 + 本地照片超链接
+    6. 更新总行的 COUNTA/SUM 公式并按车间名更新标题(A1)
     """
     def _populate(wb) -> None:
         ws = wb.active  # 第一个 sheet,通常是 Sheet1
@@ -146,19 +147,35 @@ def create_daily_xlsx(
         if total_row is None:
             total_row = ws.max_row
 
-        # openpyxl 的 insert_rows 不会自动移动合并单元格,
-        # 先取消所有合并区域,插入行后再按需重新合并
+        # openpyxl 的 insert_rows/delete_rows 不会自动移动合并单元格,
+        # 先取消所有合并区域,调整行数后再按需重新合并
         merged_ranges = list(ws.merged_cells.ranges)
         for mr in merged_ranges:
             ws.unmerge_cells(str(mr))
 
-        # 如果记录数超过模板预留的数据行数,在合计行前插入足够行
-        needed_rows = len(records)
-        available_rows = total_row - 3
-        if needed_rows > available_rows:
-            rows_to_insert = needed_rows - available_rows
+        # 记下模板数据行样式(行高 + 单元格样式),扩容时套用,保持边框一致
+        data_row_style = [copy(ws.cell(row=3, column=c)._style) for c in range(1, 11)]
+        data_row_height = ws.row_dimensions[3].height
+
+        # 合计行紧跟最后一条数据:删掉模板为防溢出多放的空白行,
+        # 若记录数超过模板预留行数则插入并补齐样式
+        target_total = 3 + len(records)
+        if total_row < target_total:
+            rows_to_insert = target_total - total_row
             ws.insert_rows(total_row, rows_to_insert)
-            total_row += rows_to_insert
+            for r in range(total_row, target_total):
+                for c in range(1, 11):
+                    ws.cell(row=r, column=c)._style = copy(data_row_style[c - 1])
+                if data_row_height:
+                    ws.row_dimensions[r].height = data_row_height
+        elif total_row > target_total:
+            ws.delete_rows(target_total, total_row - target_total)
+        total_row = target_total
+
+        # 清理模板遗留的超出总行的行尺寸(如预设 100 行行高)
+        for r in list(ws.row_dimensions):
+            if r > total_row:
+                del ws.row_dimensions[r]
 
         # 清掉 row 3 ~ total_row-1 的数据(保留样式);跳过合并单元格
         for r in range(3, total_row):
@@ -238,8 +255,8 @@ def create_daily_xlsx(
                         cell.fill = _YELLOW_FILL
 
         # 更新总行(用新数据范围)
-        if total_row > 3:
-            last_data_row = 3 + len(records) - 1
+        last_data_row = total_row - 1
+        if last_data_row >= 3:
             cell = ws.cell(row=total_row, column=2)
             if not isinstance(cell, MergedCell):
                 cell.value = f'=COUNTA(A3:A{last_data_row})&"条记录"'
@@ -252,6 +269,11 @@ def create_daily_xlsx(
             cell = ws.cell(row=total_row, column=9)
             if not isinstance(cell, MergedCell):
                 cell.value = f"=SUM(I3:I{last_data_row})"
+        else:
+            for c in (2, 7, 8, 9):
+                cell = ws.cell(row=total_row, column=c)
+                if not isinstance(cell, MergedCell):
+                    cell.value = None
 
         # 重新合并标题行和合计行
         ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=10)
